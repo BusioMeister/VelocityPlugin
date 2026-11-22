@@ -1,0 +1,152 @@
+package ai.velocitysector;
+
+import com.velocitypowered.api.command.SimpleCommand;
+import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.connection.LoginEvent;
+import com.velocitypowered.api.event.player.ServerPreConnectEvent;
+import com.velocitypowered.api.proxy.ConsoleCommandSource;
+import com.velocitypowered.api.proxy.ProxyServer;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import net.kyori.adventure.title.Title;
+import net.kyori.adventure.title.TitlePart;
+import org.slf4j.Logger;
+
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+final class PlannedShutdown implements SimpleCommand {
+    private static final String CHANNEL = "aisector:shutdown:checkpoint";
+    private static final TextColor ALERT_RED = TextColor.color(0xff3030);
+    private static final TextColor COUNTER_RED = TextColor.color(0xff8080);
+    private final VelocityPlugin plugin;
+    private final ProxyServer proxy;
+    private final RedisManager redis;
+    private final Logger log;
+    private volatile UUID attempt;
+    private volatile boolean draining;
+
+    PlannedShutdown(VelocityPlugin plugin, ProxyServer proxy, RedisManager redis, Logger log) {
+        this.plugin = plugin; this.proxy = proxy; this.redis = redis; this.log = log;
+    }
+
+    @Override public boolean hasPermission(Invocation invocation) { return invocation.source() instanceof ConsoleCommandSource; }
+
+    @Override public synchronized void execute(Invocation invocation) {
+        if (!hasPermission(invocation) || attempt != null) return;
+        int seconds = 15;
+        try {
+            if (invocation.arguments().length > 0) seconds = Math.clamp(Integer.parseInt(invocation.arguments()[0]), 5, 60);
+        } catch (NumberFormatException invalid) { return; }
+        UUID id = UUID.randomUUID();
+        attempt = id;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        announce("planned-shutdown.countdown", seconds);
+        if (seconds > 5) schedule(seconds - 5, () -> { if (id.equals(attempt)) announce("planned-shutdown.countdown", 5); });
+        showCountdown(id, deadline, new HashSet<>(), 0);
+    }
+
+    private void showCountdown(UUID id, long deadline, Set<UUID> seen, int frame) {
+        if (!id.equals(attempt) || draining) return;
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0L) {
+            prepare(id);
+            return;
+        }
+        long millis = (remaining + 999_999) / 1_000_000;
+        String time = String.format(Locale.ROOT, "%d.%03d", millis / 1000, millis % 1000);
+        var subtitle = Component.text(Messages.text("planned-shutdown.alert-countdown", time), COUNTER_RED);
+        var players = proxy.getAllPlayers();
+        seen.retainAll(players.stream().map(player -> player.getUniqueId()).toList());
+        for (var player : players) {
+            if (seen.add(player.getUniqueId()) || frame % 20 == 0) {
+                player.showTitle(Title.title(alertTitle(), subtitle,
+                        Title.Times.times(Duration.ZERO, Duration.ofSeconds(2), Duration.ZERO)));
+            } else {
+                player.sendTitlePart(TitlePart.SUBTITLE, subtitle);
+            }
+        }
+        proxy.getScheduler().buildTask(plugin, () -> showCountdown(id, deadline, seen, frame + 1))
+                .delay(50L, TimeUnit.MILLISECONDS).schedule();
+    }
+
+    private static Component alertTitle() {
+        return Component.text(Messages.text("planned-shutdown.alert-title"), ALERT_RED, TextDecoration.BOLD);
+    }
+
+    private void prepare(UUID id) {
+        if (!id.equals(attempt)) return;
+        draining = true;
+        announce("planned-shutdown.saving");
+        proxy.getAllPlayers().forEach(player -> player.showTitle(Title.title(alertTitle(),
+                Component.text(Messages.text("planned-shutdown.alert-saving"), COUNTER_RED),
+                Title.Times.times(Duration.ZERO, Duration.ofSeconds(45), Duration.ZERO))));
+        redis.executeAsync(jedis -> jedis.publish(CHANNEL, "save:" + id))
+                .orTimeout(4, TimeUnit.SECONDS).whenComplete((subscribers, error) -> {
+                    if (error != null || subscribers == null || subscribers < 3) { abort(id); return; }
+                    check(id, System.nanoTime() + TimeUnit.SECONDS.toNanos(35));
+                });
+    }
+
+    private void check(UUID id, long deadline) {
+        if (!id.equals(attempt)) return;
+        redis.executeAsync(jedis -> jedis.hgetAll(CHANNEL + ":" + id)).orTimeout(4, TimeUnit.SECONDS)
+                .whenComplete((states, error) -> {
+                    if (!id.equals(attempt)) return;
+                    var expected = Set.of("Spawn", "GameWest", "GameEast");
+                    if (error != null || System.nanoTime() > deadline || expected.stream().anyMatch(s -> "failed".equals(states.get(s)))) {
+                        if (error != null) log.warn("Checkpoint lookup failed", error);
+                        else log.warn("Checkpoint incomplete: {}", states);
+                        abort(id);
+                        return;
+                    }
+                    if (!expected.stream().allMatch(s -> "saved".equals(states.get(s)))) {
+                        schedule(1, () -> check(id, deadline));
+                        return;
+                    }
+                    var reason = Component.text(Messages.text("planned-shutdown.stopped"), NamedTextColor.GOLD)
+                            .append(Component.newline()).append(Component.text(Messages.text("planned-shutdown.saved"), NamedTextColor.GREEN));
+                    proxy.getAllPlayers().forEach(player -> player.disconnect(reason));
+                    log.info("SAFE_SHUTDOWN_READY {}", id);
+                });
+    }
+
+    private synchronized void abort(UUID id) {
+        if (!id.equals(attempt)) return;
+        redis.executeAsync(jedis -> jedis.publish(CHANNEL, "cancel:" + id)).orTimeout(4, TimeUnit.SECONDS)
+                .whenComplete((ignored, error) -> {
+                    synchronized (this) {
+                        if (!id.equals(attempt)) return;
+                        attempt = null;
+                        draining = false;
+                        proxy.getAllPlayers().forEach(player -> player.clearTitle());
+                        announce("planned-shutdown.aborted");
+                        log.warn("SAFE_SHUTDOWN_ABORTED {}", id);
+                    }
+                });
+    }
+
+    @Subscribe public void login(LoginEvent event) {
+        if (draining) event.setResult(LoginEvent.ComponentResult.denied(Component.text(Messages.text("planned-shutdown.saving"))));
+    }
+
+    @Subscribe(priority = Short.MIN_VALUE)
+    public void connect(ServerPreConnectEvent event) {
+        if (draining) event.setResult(ServerPreConnectEvent.ServerResult.denied());
+    }
+
+    private void announce(String key, Object... values) {
+        var text = Component.text(Messages.text(key, values), NamedTextColor.GOLD);
+        proxy.getAllPlayers().forEach(player -> player.sendMessage(text));
+    }
+
+    private void schedule(int seconds, Runnable task) {
+        proxy.getScheduler().buildTask(plugin, task).delay(seconds, TimeUnit.SECONDS).schedule();
+    }
+}

@@ -46,7 +46,8 @@ public abstract class NetworkListener extends JedisPubSub {
             + "then local deleted = 0; "
             + "if redis.call('get', KEYS[2]) == ARGV[2] then deleted = redis.call('del', KEYS[2]); end; "
             + "redis.call('del', KEYS[1]); return deleted; else return 0 end";
-    private static final String STORE_PENDING_TARGET_SCRIPT = "redis.call('setex', KEYS[1], ARGV[1], ARGV[2]); "
+    private static final String STORE_PENDING_TARGET_SCRIPT = "if redis.call('exists', KEYS[3], KEYS[4], KEYS[5]) ~= 0 "
+            + "then return 0 end; redis.call('setex', KEYS[1], ARGV[1], ARGV[2]); "
             + "redis.call('setex', KEYS[2], ARGV[1], ARGV[3]); return 1";
     private static final String PUBLISH_SAVE_REQUEST_SCRIPT = "redis.call('setex', KEYS[1], ARGV[1], ARGV[2]); "
             + "local subscribers = redis.call('publish', ARGV[3], ARGV[4]); "
@@ -54,6 +55,24 @@ public abstract class NetworkListener extends JedisPubSub {
             + "redis.call('del', KEYS[1]); end; return subscribers";
     private static final String CLEAR_SAVE_REQUEST_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] "
             + "then return redis.call('del', KEYS[1]); end; return 0";
+    private static final String ABORT_TRANSFER_SAVE_SCRIPT =
+            "if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('del', KEYS[1]); end; "
+            + "local snapshot = redis.call('get', KEYS[3]); "
+            + "if not snapshot or redis.call('get', KEYS[2]) ~= ARGV[1] .. ':' .. snapshot then return 0; end; "
+            + "redis.call('del', KEYS[2], KEYS[3]); return redis.call('publish', ARGV[2], ARGV[3])";
+    private static final String CLAIM_SECTOR_TRANSFER_SCRIPT =
+            "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; "
+            + "local t = cjson.decode(raw); "
+            + "if t.id ~= ARGV[1] or t.state ~= 'pending' or string.lower(t.source) ~= string.lower(ARGV[2]) "
+            + "or string.lower(t.destination) ~= string.lower(ARGV[3]) then return 0 end; "
+            + "t.state = 'claimed'; redis.call('set', KEYS[1], cjson.encode(t), 'KEEPTTL'); return 1";
+    private static final String FINISH_SECTOR_TRANSFER_SCRIPT =
+            "local raw = redis.call('get', KEYS[1]); if not raw then return 0 end; "
+            + "local t = cjson.decode(raw); if t.id ~= ARGV[1] or t.state ~= 'claimed' then return 0 end; "
+            + "if ARGV[2] == 'abort' then "
+            + "for key, value in pairs(t.entries) do "
+            + "if redis.call('get', key) == value then redis.call('del', key); end; end; "
+            + "redis.call('publish', ARGV[3], ARGV[4]); end; return redis.call('del', KEYS[1])";
 
     private record PendingTransfer(Player player, RegisteredServer destination,
                                    String requesterName, String completionMessage,
@@ -594,12 +613,14 @@ public abstract class NetworkListener extends JedisPubSub {
 
     private void handleTransfer(String message) {
         if (message == null || message.isBlank()) return;
-        String[] data = message.split(":", 3);
-        if (data.length < 2 || (data.length == 3 && !isSpawnExitRoute(data[2]))) return;
-        boolean spawnExit = data.length == 3;
+        String[] data = message.split(":", 4);
+        if (data.length != 4 || (!data[2].equals("-") && !isSpawnExitRoute(data[2]))) return;
+        boolean spawnExit = !data[2].equals("-");
         UUID uuid;
+        UUID transferId;
         try {
             uuid = UUID.fromString(data[0]);
+            transferId = UUID.fromString(data[3]);
         } catch (IllegalArgumentException exception) {
             logger.warn("Ignoring transfer with invalid player UUID: {}", data[0]);
             return;
@@ -609,22 +630,34 @@ public abstract class NetworkListener extends JedisPubSub {
             logger.warn("Ignoring transfer with invalid destination for {}", uuid);
             return;
         }
-        Optional<RegisteredServer> destination = proxy.getServer(targetServerName);
-        if (destination.isEmpty()) {
-            logger.warn("Ignoring transfer to unknown destination {} for {}", targetServerName, uuid);
-            return;
-        }
         proxy.getPlayer(uuid).ifPresent(player -> {
-            destination.ifPresent(server -> {
+            var source = player.getCurrentServer().orElse(null);
+            if (source == null) return;
+            redisManager.executeAsync(jedis -> jedis.eval(CLAIM_SECTOR_TRANSFER_SCRIPT,
+                    java.util.List.of("player:sector_transfer:" + uuid),
+                    java.util.List.of(transferId.toString(), source.getServerInfo().getName(), targetServerName)))
+                .thenAccept(claim -> {
+                if (!(claim instanceof Number status) || status.longValue() != 1) return;
+                if (proxy.getPlayer(uuid).orElse(null) != player || player.getCurrentServer().orElse(null) != source) return;
+                RegisteredServer server = proxy.getServer(targetServerName).orElse(null);
                 boolean onSpawn = spawnExitGate.onSpawn(player);
-                if (spawnExit != onSpawn || (spawnExit && spawnExitGate.isSpawn(targetServerName))) return;
+                if (server == null || spawnExit != onSpawn || (spawnExit && spawnExitGate.isSpawn(targetServerName))) {
+                    finishSectorTransfer(uuid, transferId, true);
+                    return;
+                }
                 SpawnExitGate.Permit permit = spawnExit ? spawnExitGate.authorize(player, server) : null;
                 player.createConnectionRequest(server).connect().whenComplete((result, error) -> {
                     if (permit != null) spawnExitGate.revoke(permit);
                     if (error != null || result == null || !result.isSuccessful()) {
-                        logger.warn("Transfer of {} to {} failed", player.getUsername(), targetServerName, error);
+                        if (error == null && result != null
+                                && result.getStatus() != com.velocitypowered.api.proxy.ConnectionRequestBuilder.Status.CONNECTION_IN_PROGRESS
+                                && player.getCurrentServer().orElse(null) == source) {
+                            finishSectorTransfer(uuid, transferId, true);
+                        }
+                        logger.warn("Sector transfer {} for {} to {} failed", transferId, player.getUsername(), targetServerName, error);
                         return;
                     }
+                    finishSectorTransfer(uuid, transferId, false);
                     Document update = new Document("$set", new Document("sector", targetServerName));
                     mongoDBManager.updateOneByUuidAsync("users", uuid.toString(), update)
                             .exceptionally(exception -> {
@@ -633,8 +666,26 @@ public abstract class NetworkListener extends JedisPubSub {
                                 return null;
                             });
                 });
+            }).exceptionally(error -> {
+                logger.warn("Could not claim sector transfer {} for {}", transferId, uuid, error);
+                return null;
             });
         });
+    }
+
+    private void finishSectorTransfer(UUID playerId, UUID transferId, boolean abort) {
+        JsonObject cancellation = new JsonObject();
+        cancellation.addProperty("requestId", transferId.toString());
+        cancellation.addProperty("uuid", playerId.toString());
+        cancellation.addProperty("cancelled", true);
+        redisManager.executeAsync(jedis -> jedis.eval(FINISH_SECTOR_TRANSFER_SCRIPT,
+                java.util.List.of("player:sector_transfer:" + playerId),
+                java.util.List.of(transferId.toString(), abort ? "abort" : "success",
+                        RedisChannels.SAVE_PLAYER_DATA, cancellation.toString())))
+                .exceptionally(error -> {
+                    logger.warn("Could not finish sector transfer {} for {}", transferId, playerId, error);
+                    return null;
+                });
     }
 
     private void handleSektorRequest(JsonObject data) {
@@ -676,7 +727,7 @@ public abstract class NetworkListener extends JedisPubSub {
                 PendingTransfer replaced = pendingTransfers.remove(replacedRequestId);
                 if (replaced != null) {
                     cleanupPendingTarget(replaced);
-                    clearSaveRequestToken(playerUuid, replacedRequestId);
+                    abortTransferSave(playerUuid, replacedRequestId);
                     logger.info("Replaced pending transfer {} for {} with newer request {}",
                             replacedRequestId, player.getUsername(), requestId);
                 }
@@ -697,15 +748,15 @@ public abstract class NetworkListener extends JedisPubSub {
         publication
                 .whenComplete((subscribers, error) -> {
                     if (!requestId.equals(pendingTransferByPlayer.get(playerUuid))
-                            || pendingTransfers.get(requestId) != pending) {
-                        clearSaveRequestToken(playerUuid, requestId);
-                        cleanupPendingTarget(pending);
+                             || pendingTransfers.get(requestId) != pending) {
+                        // An ACK can arrive before the local PUBLISH future completes.
+                        // The ACK handler (or the replacement/timeout path) owns cleanup.
                         return;
                     }
                     if (error != null || subscribers == null || subscribers == 0L) {
-                        pendingTransfers.remove(requestId, pending);
+                        if (!pendingTransfers.remove(requestId, pending)) return;
                         pendingTransferByPlayer.remove(playerUuid, requestId);
-                        clearSaveRequestToken(playerUuid, requestId);
+                        abortTransferSave(playerUuid, requestId);
                         cleanupPendingTarget(pending);
                         if (error != null) {
                             logger.error("Could not request a transfer save for {}", player.getUsername(), error);
@@ -724,7 +775,7 @@ public abstract class NetworkListener extends JedisPubSub {
                         if (timedOut != null) {
                             pendingTransferByPlayer.remove(playerUuid, requestId);
                             cleanupPendingTarget(timedOut);
-                            clearSaveRequestToken(playerUuid, requestId);
+                            abortTransferSave(playerUuid, requestId);
                             logger.warn("Timed out waiting for transfer save acknowledgement for {}",
                                     player.getUsername());
                             notifyTransferFailure(timedOut,
@@ -735,9 +786,18 @@ public abstract class NetworkListener extends JedisPubSub {
     }
 
     private CompletableFuture<Object> storePendingTargetAsync(String targetKey, String targetValue,
-                                                               String tokenKey, String token) {
-        return redisManager.executeAsync(jedis -> jedis.eval(STORE_PENDING_TARGET_SCRIPT,
-                java.util.List.of(targetKey, tokenKey), java.util.List.of("60", targetValue, token)));
+                                                                String tokenKey, String token) {
+        String uuid = targetKey.substring(targetKey.lastIndexOf(':') + 1);
+        return redisManager.executeAsync(jedis -> {
+            Object result = jedis.eval(STORE_PENDING_TARGET_SCRIPT,
+                    java.util.List.of(targetKey, tokenKey, "player:sector_transfer:" + uuid,
+                            "player:final_teleport_target:" + uuid, "player:force_sector_spawn:" + uuid),
+                    java.util.List.of("60", targetValue, token));
+            if (!(result instanceof Number status) || status.longValue() != 1) {
+                throw new IllegalStateException("A destination is already reserved for this player");
+            }
+            return result;
+        });
     }
 
     private void handleSaveAcknowledgement(JsonObject acknowledgement) {
@@ -767,7 +827,7 @@ public abstract class NetworkListener extends JedisPubSub {
         if (!requestId.equals(pendingTransferByPlayer.get(playerUuid))) {
             logger.debug("Ignoring stale transfer save acknowledgement {} for {}", requestId,
                     pending.player().getUsername());
-            clearSaveRequestToken(playerUuid, requestId);
+            abortTransferSave(playerUuid, requestId);
             cleanupPendingTarget(pending);
             return;
         }
@@ -789,6 +849,7 @@ public abstract class NetworkListener extends JedisPubSub {
                     if (error != null) {
                         if (pendingTransferByPlayer.remove(playerUuid, requestId)) {
                             cleanupPendingTarget(pending);
+                            abortTransferSave(playerUuid, requestId);
                             logger.error("Could not validate pending transfer target for {}",
                                     pending.player().getUsername(), error);
                              notifyTransferFailure(pending, Messages.text("network-listener.failed-transfer-ack"));
@@ -800,9 +861,10 @@ public abstract class NetworkListener extends JedisPubSub {
                         logger.debug("Ignoring superseded transfer save acknowledgement {} for {}", requestId,
                                 pending.player().getUsername());
                         cleanupPendingTarget(pending);
+                        abortTransferSave(playerUuid, requestId);
                         return;
                     }
-                    startPendingTransfer(pending);
+                    startPendingTransfer(pending, requestId);
                 });
     }
 
@@ -821,7 +883,7 @@ public abstract class NetworkListener extends JedisPubSub {
         }
     }
 
-    private void startPendingTransfer(PendingTransfer pending) {
+    private void startPendingTransfer(PendingTransfer pending, String requestId) {
         Player currentPlayer = proxy.getPlayer(pending.player().getUniqueId()).orElse(null);
         if (currentPlayer == null || currentPlayer != pending.player()) {
             cleanupPendingTarget(pending);
@@ -829,6 +891,7 @@ public abstract class NetworkListener extends JedisPubSub {
             return;
         }
 
+        var source = currentPlayer.getCurrentServer().orElse(null);
         SpawnExitGate.Permit permit = pending.adminPurpose() != null && spawnExitGate.onSpawn(currentPlayer)
                 ? spawnExitGate.authorize(currentPlayer, pending.destination()) : null;
         currentPlayer.createConnectionRequest(pending.destination()).connect().whenComplete((result, error) -> {
@@ -840,6 +903,11 @@ public abstract class NetworkListener extends JedisPubSub {
             }
             if (error != null || result == null || !result.isSuccessful()) {
                 cleanupPendingTarget(pending);
+                if (error == null && result != null && source != null
+                        && result.getStatus() != com.velocitypowered.api.proxy.ConnectionRequestBuilder.Status.CONNECTION_IN_PROGRESS
+                        && currentPlayer.getCurrentServer().orElse(null) == source) {
+                    abortTransferSave(currentPlayer.getUniqueId(), requestId);
+                }
                 logger.warn("Transfer of {} to {} failed after save confirmation",
                         pending.player().getUsername(), pending.destination().getServerInfo().getName(), error);
                  notifyTransferFailure(pending, Messages.text("network-listener.failed-target-connect"));
@@ -851,6 +919,22 @@ public abstract class NetworkListener extends JedisPubSub {
             logger.info("Transfer of {} to {} completed after save confirmation", pending.player().getUsername(),
                     pending.destination().getServerInfo().getName());
         });
+    }
+
+    private void abortTransferSave(UUID playerUuid, String requestId) {
+        JsonObject cancellation = new JsonObject();
+        cancellation.addProperty("requestId", requestId);
+        cancellation.addProperty("uuid", playerUuid.toString());
+        cancellation.addProperty("cancelled", true);
+        String snapshotKey = "player:data:" + playerUuid;
+        transferRequestSequencer.submit(playerUuid, () -> redisManager.executeAsync(jedis -> jedis.eval(
+                ABORT_TRANSFER_SAVE_SCRIPT,
+                java.util.List.of("player:transfer_save_request:" + playerUuid, snapshotKey + ":request", snapshotKey),
+                java.util.List.of(requestId, RedisChannels.SAVE_PLAYER_DATA, cancellation.toString()))))
+                .exceptionally(error -> {
+                    logger.warn("Could not cancel saved transfer {} for {}", requestId, playerUuid, error);
+                    return null;
+                });
     }
 
     private void notifyTransferFailure(PendingTransfer pending, String message) {

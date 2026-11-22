@@ -56,6 +56,10 @@ public class VelocityPlugin {
         }
         ServerListMotd motd = new ServerListMotd(dataDirectory, logger);
         proxy.getEventManager().register(this, motd);
+        if (Boolean.getBoolean("aisector.localOfflineSkins")) {
+            proxy.getEventManager().register(this, new LocalOfflineSkins(proxy));
+            logger.info("Local offline skin lookup enabled (loopback only).");
+        }
         proxy.getCommandManager().register(proxy.getCommandManager().metaBuilder("motd").plugin(this).build(), motd);
         String redisHost = System.getProperty("aisector.redis.host",
                 System.getenv().getOrDefault("AISECTOR_REDIS_HOST", "127.0.0.1"));
@@ -112,6 +116,8 @@ public class VelocityPlugin {
 
 
         proxy.getChannelRegistrar().register(VelocityGlobalChat.CHANNEL);
+        proxy.getChannelRegistrar().register(CombatGate.CHANNEL);
+        proxy.getEventManager().register(this, new CombatGate());
         proxy.getChannelRegistrar().register(FixedTabLayout.CHANNEL);
         proxy.getEventManager().register(this, new FixedTabLayout());
         proxy.getEventManager().register(this, spawnExitGate);
@@ -120,6 +126,10 @@ public class VelocityPlugin {
         proxy.getEventManager().register(this,
                 new PlayerJoinVelocityListener(this, playerSectorPersistence, proxy, logger));
         proxy.getEventManager().register(this, new VelocityGlobalChat(proxy, logger));
+        var plannedShutdown = new PlannedShutdown(this, proxy, redisManager, logger);
+        proxy.getEventManager().register(this, plannedShutdown);
+        proxy.getCommandManager().register(proxy.getCommandManager().metaBuilder("redeploy-stop").plugin(this).build(), plannedShutdown);
+        logger.info("Planned shutdown checkpoints enabled.");
         proxy.getEventManager().register(this, new TabCompleteListener(onlinePlayersListener));
         proxy.getEventManager().register(this, new BanLoginListener(redisManager, logger));
         proxy.getEventManager().register(this, new MaintenanceLoginListener(redisManager, logger));

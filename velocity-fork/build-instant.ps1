@@ -28,6 +28,7 @@ Get-PinnedSource 'https://github.com/CodeAndCup/InstantTransfer.git' '74e1be2b0f
 $upstream = Join-Path $instant 'velocity-patch/seamless.patch'
 Invoke-Checked 'git' @('-C', $velocity, 'apply', '--exclude=*/StateRegistry.java', $upstream)
 Invoke-Checked 'git' @('-C', $velocity, 'apply', (Join-Path $overlay 'instanttransfer-velocity-4.3.1-mc26.3-overlay.patch'))
+Invoke-Checked 'git' @('-C', $velocity, 'apply', (Join-Path $overlay 'instanttransfer-reserved-self-id.patch'))
 Invoke-Checked 'git' @('-C', $instant, 'apply', (Join-Path $overlay 'instanttransfer-plugin-mc26.3-overlay.patch'))
 
 Push-Location $velocity

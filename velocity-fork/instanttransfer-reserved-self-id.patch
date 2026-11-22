@@ -1,0 +1,51 @@
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java b/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
+--- a/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
+@@ -655,6 +655,9 @@
+    * companion proxy plugin can remap entity ids (issue #251).
+    */
+   private int seamlessClientEntityId = -1;
++  // Vanilla backends issue small, process-local entity IDs. Reserve one high positive ID
++  // in each client connection so a mob on another backend cannot replace LocalPlayer.
++  private static final int SEAMLESS_LOCAL_PLAYER_ID = 2_000_000_000;
+ 
+   /**
+    * Dimension type key of the CLIENT's current level, set by every JoinGame/Respawn actually
+@@ -764,14 +767,27 @@
+    */
+   public void handleBackendJoinGame(JoinGamePacket joinGame, VelocityServerConnection destination) {
+     final MinecraftConnection serverMc = destination.ensureConnected();
++    final int backendEntityId = joinGame.getEntityId();
+ 
+     if (!spawned) {
+       // The player wasn't spawned in yet, so we don't need to do anything special. Just send
+       // JoinGame.
+       spawned = true;
+-      seamlessClientEntityId = joinGame.getEntityId();
++      final boolean reserveSelfId = SEAMLESS_SWITCH
++          && player.getProtocolVersion() == ProtocolVersion.MINECRAFT_26_3
++          && isSeamlessBackend(destination.getServerInfo().getName())
++          && backendEntityId != SEAMLESS_LOCAL_PLAYER_ID;
++      seamlessClientEntityId = reserveSelfId ? SEAMLESS_LOCAL_PLAYER_ID : backendEntityId;
+       seamlessClientDimension = seamlessDimensionKey(joinGame);
++      if (reserveSelfId) {
++        joinGame.setEntityId(seamlessClientEntityId);
++      }
+       player.getConnection().delayedWrite(joinGame);
++      if (reserveSelfId) {
++        String idsPayload = seamlessClientEntityId + ":" + backendEntityId + ":-1:init";
++        player.getConnection().delayedWrite(new PluginMessagePacket("instanttransfer:ids",
++            Unpooled.wrappedBuffer(idsPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++      }
+       // Required for Legacy Forge
+       player.getPhase().onFirstJoin(player);
+     } else {
+@@ -789,7 +805,7 @@
+       }
+     }
+ 
+-    destination.setEntityId(joinGame.getEntityId()); // used for sound api
++    destination.setEntityId(backendEntityId); // used for sound api
+     seamlessInFlight = false;
+     if (player.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
+       player.getBossBarManager().sendBossBars();
