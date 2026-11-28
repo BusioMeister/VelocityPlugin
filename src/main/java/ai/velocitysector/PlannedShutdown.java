@@ -2,9 +2,11 @@ package ai.velocitysector;
 
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.command.CommandExecuteEvent;
 import com.velocitypowered.api.event.connection.LoginEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.proxy.ConsoleCommandSource;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -23,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 
 final class PlannedShutdown implements SimpleCommand {
     private static final String CHANNEL = "aisector:shutdown:checkpoint";
+    private static final Set<String> SECTORS = Set.of("Spawn", "GameWest", "GameEast");
     private static final TextColor ALERT_RED = TextColor.color(0xff3030);
     private static final TextColor COUNTER_RED = TextColor.color(0xff8080);
     private final VelocityPlugin plugin;
@@ -46,6 +49,36 @@ final class PlannedShutdown implements SimpleCommand {
         } catch (NumberFormatException invalid) { return; }
         UUID id = UUID.randomUUID();
         attempt = id;
+        int duration = seconds;
+        redis.executeAsync(jedis -> jedis.publish(CHANNEL, "freeze:" + id))
+                .orTimeout(4, TimeUnit.SECONDS).whenComplete((subscribers, error) -> {
+                    if (error != null || subscribers == null || subscribers < 3) {
+                        abort(id);
+                        return;
+                    }
+                    awaitFreeze(id, duration, System.nanoTime() + TimeUnit.SECONDS.toNanos(3));
+                });
+    }
+
+    private void awaitFreeze(UUID id, int seconds, long deadline) {
+        if (!id.equals(attempt)) return;
+        redis.executeAsync(jedis -> jedis.hgetAll(CHANNEL + ":" + id)).orTimeout(1, TimeUnit.SECONDS)
+                .whenComplete((states, error) -> {
+                    if (!id.equals(attempt)) return;
+                    if (error != null || System.nanoTime() >= deadline
+                            || SECTORS.stream().anyMatch(s -> "failed".equals(states.get("freeze:" + s)))) {
+                        abort(id);
+                    } else if (SECTORS.stream().allMatch(s -> "ready".equals(states.get("freeze:" + s)))) {
+                        beginCountdown(id, seconds);
+                    } else {
+                        proxy.getScheduler().buildTask(plugin, () -> awaitFreeze(id, seconds, deadline))
+                                .delay(100L, TimeUnit.MILLISECONDS).schedule();
+                    }
+                });
+    }
+
+    private void beginCountdown(UUID id, int seconds) {
+        if (!id.equals(attempt)) return;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         announce("planned-shutdown.countdown", seconds);
         if (seconds > 5) schedule(seconds - 5, () -> { if (id.equals(attempt)) announce("planned-shutdown.countdown", 5); });
@@ -99,14 +132,13 @@ final class PlannedShutdown implements SimpleCommand {
         redis.executeAsync(jedis -> jedis.hgetAll(CHANNEL + ":" + id)).orTimeout(4, TimeUnit.SECONDS)
                 .whenComplete((states, error) -> {
                     if (!id.equals(attempt)) return;
-                    var expected = Set.of("Spawn", "GameWest", "GameEast");
-                    if (error != null || System.nanoTime() > deadline || expected.stream().anyMatch(s -> "failed".equals(states.get(s)))) {
+                    if (error != null || System.nanoTime() > deadline || SECTORS.stream().anyMatch(s -> "failed".equals(states.get(s)))) {
                         if (error != null) log.warn("Checkpoint lookup failed", error);
                         else log.warn("Checkpoint incomplete: {}", states);
                         abort(id);
                         return;
                     }
-                    if (!expected.stream().allMatch(s -> "saved".equals(states.get(s)))) {
+                    if (!SECTORS.stream().allMatch(s -> "saved".equals(states.get(s)))) {
                         schedule(1, () -> check(id, deadline));
                         return;
                     }
@@ -133,12 +165,19 @@ final class PlannedShutdown implements SimpleCommand {
     }
 
     @Subscribe public void login(LoginEvent event) {
-        if (draining) event.setResult(LoginEvent.ComponentResult.denied(Component.text(Messages.text("planned-shutdown.saving"))));
+        if (attempt != null) event.setResult(LoginEvent.ComponentResult.denied(Component.text(Messages.text("planned-shutdown.alert-title"))));
     }
 
     @Subscribe(priority = Short.MIN_VALUE)
     public void connect(ServerPreConnectEvent event) {
-        if (draining) event.setResult(ServerPreConnectEvent.ServerResult.denied());
+        if (attempt != null) event.setResult(ServerPreConnectEvent.ServerResult.denied());
+    }
+
+    @Subscribe(priority = Short.MIN_VALUE)
+    public void command(CommandExecuteEvent event) {
+        if (attempt != null && event.getCommandSource() instanceof Player) {
+            event.setResult(CommandExecuteEvent.CommandResult.denied());
+        }
     }
 
     private void announce(String key, Object... values) {
