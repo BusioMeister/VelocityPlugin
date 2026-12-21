@@ -83,6 +83,16 @@ public final class PendingBackups {
         }));
     }
 
+    /** Finds the identity of an interrupted application, without returning inventory to apply again. */
+    public CompletableFuture<Pickup> findClaimed(UUID recipient) {
+        return index.thenCompose(ignored -> mongo.executeAsync(() -> {
+            var row = collection().find(Filters.and(recipient(recipient), Filters.exists(CONSUMER)))
+                    .projection(Projections.include(CONSUMER)).first();
+            return row == null ? null : new Pickup(row.getObjectId("_id"), recipient,
+                    UUID.fromString(row.getString(CONSUMER)), null);
+        }));
+    }
+
     /** A release is valid only when the consumer has not started applying the inventory. */
     public CompletableFuture<Boolean> releaseUnapplied(Pickup pickup) {
         return updatePickup(pickup, Updates.unset(CONSUMER));
