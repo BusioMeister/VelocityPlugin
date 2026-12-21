@@ -64,13 +64,21 @@ final class DurableSeamRouter {
 
     CompletableFuture<String> initialRoute(UUID uuid, String name) {
         return transfers.read(uuid).thenCompose(transfer -> {
-            if (transfer != null && (transfer.phase() == SectorTransfers.Phase.ROUTING
-                    || transfer.phase() == SectorTransfers.Phase.CLAIMED)
-                    && allowed(transfer.route().source(), transfer.route().destination(), transfer.route().exit())) {
-                return CompletableFuture.completedFuture(transfer.route().destination());
-            }
+            String recorded = reconnectSector(transfer, spawnExitGate.requiresDurableTransfers());
+            if (recorded != null) return CompletableFuture.completedFuture(recorded);
             return persistence.loadAndUpdate(uuid, name);
         });
+    }
+
+    static String reconnectSector(SectorTransfers.Transfer transfer, boolean durableOnly) {
+        if (transfer == null) return null;
+        var route = transfer.route();
+        if (!allowed(route.source(), route.destination(), route.exit())) return null;
+        return switch (transfer.phase()) {
+            case ROUTING, CLAIMED -> route.destination();
+            case COMPLETED -> durableOnly ? route.destination() : null;
+            case PREPARED, CANCELLED -> durableOnly ? route.source() : null;
+        };
     }
 
     CompletableFuture<Void> requestAdminSave(Player player, RegisteredServer destination, String kind, String target,
@@ -160,8 +168,7 @@ final class DurableSeamRouter {
                                               RegisteredServer destination, boolean ready) {
         if (!ready || !current(source) || !adminCommandCurrent(route))
             return transfers.cancelFailedRoute(route).thenApply(ignored -> "rejected");
-        var permit = spawnExitGate.onSpawn(source.player) && (SectorTransferRequest.isSpawnExit(route.exit())
-                || SectorTransferRequest.isAdminRoute(route.source(), route.destination(), route.exit()))
+        var permit = spawnExitGate.requiresPermit(route.source(), route.destination())
                 ? spawnExitGate.authorize(source.player, destination) : null;
         try {
             source.player.createConnectionRequest(destination).connect().whenComplete((result, error) -> {

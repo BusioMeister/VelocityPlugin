@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SpawnExitGateTest {
     @Test void deniesOrdinarySwitchAndOnlyConsumesMatchingSessionAndTargetOnce() {
-        var gate = new SpawnExitGate("Spawn");
+        var gate = new SpawnExitGate("Spawn", false);
         var spawn = server("Spawn");
         var west = server("GameWest");
         var east = server("GameEast");
@@ -34,6 +34,22 @@ class SpawnExitGateTest {
         assertTrue(allowed(gate, player(uuid, null), null, spawn));
     }
 
+    @Test void durableModeRequiresAPermitForAllBackendSwitches() {
+        var gate = new SpawnExitGate("Spawn", true);
+        var spawn = server("Spawn");
+        var west = server("GameWest");
+        var east = server("GameEast");
+        UUID uuid = UUID.randomUUID();
+        var player = player(uuid, west);
+        assertTrue(allowed(gate, player(uuid, null), null, east));
+        assertFalse(allowed(gate, player, west, east));
+        assertFalse(allowed(gate, player, west, spawn));
+        assertFalse(allowed(gate, player, null, east));
+        gate.authorize(player, east);
+        assertTrue(allowed(gate, player, west, east));
+        assertFalse(allowed(gate, player, west, east));
+    }
+
     private static boolean allowed(SpawnExitGate gate, Player player, RegisteredServer from, RegisteredServer to) {
         var event = new ServerPreConnectEvent(player, to, from);
         gate.onConnect(event);
@@ -46,7 +62,11 @@ class SpawnExitGateTest {
     }
 
     private static Player player(UUID uuid, RegisteredServer current) {
-        var connection = current == null ? null : proxy(ServerConnection.class, (p, method, args) -> current.getServerInfo());
+        var connection = current == null ? null : proxy(ServerConnection.class, (p, method, args) -> switch (method.getName()) {
+            case "getServer" -> current;
+            case "getServerInfo" -> current.getServerInfo();
+            default -> throw new AssertionError(method.getName());
+        });
         return proxy(Player.class, (p, method, args) -> switch (method.getName()) {
             case "getUniqueId" -> uuid;
             case "getCurrentServer" -> Optional.ofNullable(connection);

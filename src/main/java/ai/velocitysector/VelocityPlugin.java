@@ -106,7 +106,7 @@ public class VelocityPlugin {
                 System.getenv().getOrDefault("AISECTOR_LOCKED_SPAWN", ""));
         if (!lockedSpawn.isEmpty() && !PlayerSectorPersistence.isValidSectorName(lockedSpawn))
             throw new IllegalArgumentException("Invalid aisector.locked-spawn name");
-        SpawnExitGate spawnExitGate = new SpawnExitGate(lockedSpawn);
+        SpawnExitGate spawnExitGate = new SpawnExitGate(lockedSpawn, !redisEnabled);
         playerSectorPersistence = new PlayerSectorPersistence(mongoDBManager, lockedSpawn.isEmpty() ? "Sector1" : lockedSpawn);
         boolean mongoSeams = Boolean.getBoolean("aisector.transfer.mongo-seams");
         if (mongoSeams && (sectorStatistics.readsRedis() || !"Spawn".equals(lockedSpawn)))
