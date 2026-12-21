@@ -68,8 +68,8 @@ public final class SectorWire {
                     double tps = frame.readDouble();
                     long ram = frame.readLong();
                     int flags = frame.isReadable() ? frame.readUnsignedByte() : 0;
-                    if (flags > 1) throw new CorruptedFrameException("Unknown telemetry capability");
-                    out.add(new SectorTelemetry(tps, ram, flags == 1));
+                    if (flags > SectorTelemetry.ALL_ROUTES) throw new CorruptedFrameException("Unknown telemetry capability");
+                    out.add(new SectorTelemetry(tps, ram, flags));
                 }
                 else if (type == PRESENCE) out.add(readPresence(frame));
                 else if (type == VANISH) out.add(readVanish(frame));
@@ -152,12 +152,12 @@ public final class SectorWire {
         @Override
         protected void encode(ChannelHandlerContext context, Object message, ByteBuf out) {
             if (message instanceof SectorTelemetry telemetry) {
-                out.writeInt(TELEMETRY_BYTES + (telemetry.durableSeams() ? 1 : 0));
+                 out.writeInt(TELEMETRY_BYTES + (telemetry.transferVersion() > 0 ? 1 : 0));
                 out.writeByte(VERSION);
                 out.writeByte(TELEMETRY);
                 out.writeDouble(telemetry.tps());
                 out.writeLong(telemetry.heapUsedMiB());
-                if (telemetry.durableSeams()) out.writeByte(1);
+                 if (telemetry.transferVersion() > 0) out.writeByte(telemetry.transferVersion());
             } else if (message instanceof PlayerPresence presence) {
                 if (presence.names().size() > maxNames) throw new IllegalArgumentException("Presence exceeds role limit");
                 int lengthIndex = out.writerIndex();

@@ -69,13 +69,15 @@ public class VelocityPlugin {
             logger.error("Could not configure sector telemetry; VelocitySector will not start", error);
             return;
         }
+        boolean redisEnabled = Boolean.parseBoolean(System.getProperty("aisector.redis.enabled", "true"));
+        if (!redisEnabled && sectorStatistics.readsRedis()) throw new IllegalStateException("Running without Redis requires Netty mode");
         String redisHost = System.getProperty("aisector.redis.host",
                 System.getenv().getOrDefault("AISECTOR_REDIS_HOST", "127.0.0.1"));
         int redisPort = Integer.parseInt(System.getProperty("aisector.redis.port",
                 System.getenv().getOrDefault("AISECTOR_REDIS_PORT", "6379")));
         String redisPassword = System.getProperty("aisector.redis.password",
                 System.getenv().getOrDefault("AISECTOR_REDIS_PASSWORD", ""));
-        redisManager = new RedisManager(redisHost, redisPort, redisPassword,
+        if (redisEnabled) redisManager = new RedisManager(redisHost, redisPort, redisPassword,
                 message -> logger.warn("{}", message));
         if (sectorStatistics.readsRedis()) redisManager.subscribe(new redis.clients.jedis.JedisPubSub() {
             @Override public void onMessage(String channel, String request) {
@@ -109,8 +111,10 @@ public class VelocityPlugin {
         boolean mongoSeams = Boolean.getBoolean("aisector.transfer.mongo-seams");
         if (mongoSeams && (sectorStatistics.readsRedis() || !"Spawn".equals(lockedSpawn)))
             throw new IllegalStateException("Mongo seams require Netty mode and the locked Spawn layout");
+        if (!redisEnabled && (!mongoBans || !mongoMaintenance || !mongoSeams))
+            throw new IllegalStateException("Running without Redis requires Mongo moderation, maintenance and durable transfers");
         var durableSeams = mongoSeams ? new DurableSeamRouter(proxy, new ai.aisector.shared.database.SectorTransfers(mongoDBManager),
-                sectorStatistics, playerSectorPersistence, logger) : null;
+                sectorStatistics, playerSectorPersistence, spawnExitGate, logger) : null;
         if (sectorStatistics.readsRedis()) redisManager.psubscribe(onlinePlayersListener, RedisChannels.ONLINE_PLAYERS_PATTERN);
 
         CommandMeta meta = proxy.getCommandManager()
@@ -122,17 +126,21 @@ public class VelocityPlugin {
         proxy.getCommandManager().register(meta, whitelistCommand);
 
         NetworkListener networkListener = new NetworkListener(proxy, redisManager, mongoDBManager, tpaRequests,
-                onlinePlayersListener, logger, spawnExitGate, sectorStatistics) {};
+                onlinePlayersListener, logger, spawnExitGate, sectorStatistics, durableSeams) {};
         var plannedShutdown = new PlannedShutdown(this, proxy, redisManager, logger, sectorStatistics);
         sectorStatistics.routeQueries((sector, query) -> {
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.TRANSFER_SESSION
-                    || query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_SEAM) {
+                    || query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_SEAM
+                    || query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_RETURN) {
                 if (durableSeams == null || shuttingDown)
                     throw new IllegalStateException("Durable seams are unavailable");
-                return query.kind() == ai.aisector.shared.net.SectorQuery.Kind.TRANSFER_SESSION
-                        ? java.util.concurrent.CompletableFuture.completedFuture(
-                                durableSeams.sourceSession(sector, java.util.UUID.fromString(query.argument())))
-                        : durableSeams.dispatch(sector, ai.aisector.shared.net.SectorTransferRequest.parse(query.argument()));
+                if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.TRANSFER_SESSION)
+                    return java.util.concurrent.CompletableFuture.completedFuture(
+                            durableSeams.sourceSession(sector, java.util.UUID.fromString(query.argument())));
+                var request = ai.aisector.shared.net.SectorTransferRequest.parse(query.argument());
+                return query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_RETURN
+                        ? durableSeams.returnToSpawn(sector, request)
+                        : durableSeams.dispatch(sector, request);
             }
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.SECTOR_TRANSFER) {
                 if (sectorStatistics.readsRedis() || shuttingDown)
@@ -173,7 +181,7 @@ public class VelocityPlugin {
             }
             return java.util.concurrent.CompletableFuture.completedFuture(result);
         });
-        redisManager.subscribe(
+        if (redisEnabled) redisManager.subscribe(
                 networkListener,
                  RedisChannels.LEGACY_TP_REQUEST,
                  RedisChannels.INVSEE_REQUEST, RedisChannels.BAN_BROADCAST,

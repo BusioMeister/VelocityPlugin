@@ -68,8 +68,8 @@ final class SectorStatistics implements AutoCloseable {
 
     boolean readsRedis() { return mode != Mode.NETTY; }
 
-    CompletableFuture<Boolean> durableSeamsAvailable(String source, String destination) {
-        return readsRedis() ? CompletableFuture.completedFuture(false) : server.durableSeamsAvailable(source, destination);
+    CompletableFuture<Boolean> durableSeamsAvailable(String source, String destination, int version) {
+        return readsRedis() ? CompletableFuture.completedFuture(false) : server.durableSeamsAvailable(source, destination, version);
     }
 
     void routeQueries(java.util.function.BiFunction<String, SectorQuery, CompletableFuture<String>> handler) { queries = handler; }

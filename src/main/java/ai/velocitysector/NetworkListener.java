@@ -41,6 +41,7 @@ public abstract class NetworkListener extends JedisPubSub {
 
     private final Gson gson = new Gson();
     private final SectorStatistics sectorStats;
+    private final DurableSeamRouter durableTransfers;
     private final Map<String, PendingTransfer> pendingTransfers = new ConcurrentHashMap<>();
     private final Map<UUID, String> pendingTransferByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, AdminLookup> adminLookups = new ConcurrentHashMap<>();
@@ -104,7 +105,7 @@ public abstract class NetworkListener extends JedisPubSub {
     public NetworkListener(ProxyServer proxy, RedisManager redisManager, MongoDBManager mongoDBManager,
                            Map<UUID, PendingTpaRequest> tpaRequests,
                            OnlinePlayersListener onlinePlayersListener, Logger logger, SpawnExitGate spawnExitGate,
-                           SectorStatistics sectorStats) {
+                           SectorStatistics sectorStats, DurableSeamRouter durableTransfers) {
         this.proxy = proxy;
         this.redisManager = redisManager;
         this.onlinePlayersListener = onlinePlayersListener;
@@ -113,6 +114,7 @@ public abstract class NetworkListener extends JedisPubSub {
         this.logger = logger;
         this.spawnExitGate = spawnExitGate;
         this.sectorStats = sectorStats;
+        this.durableTransfers = durableTransfers;
     }
 
     private static final LegacyComponentSerializer LEGACY =
@@ -350,6 +352,8 @@ public abstract class NetworkListener extends JedisPubSub {
             admin.sendMessage(lc(Messages.text("network-listener.gracz-zmienil-sektor-sprobuj-ponownie")));
             return;
         }
+        if (tryDurableAdminTransfer(admin, targetServer, SectorTransferRequest.ADMIN_TP,
+                locationJson.toString(), admin.getUsername(), null, () -> lookup == null || lookup.current())) return;
         storePendingTargetAsync(targetKey, locationJson.toString(), cleanupTokenKey, cleanupToken)
                 .whenComplete((ignored, error) -> {
                     if (proxy.getPlayer(admin.getUniqueId()).orElse(null) != admin || (lookup != null && !lookup.current())) {
@@ -643,6 +647,9 @@ public abstract class NetworkListener extends JedisPubSub {
         String cleanupToken = UUID.randomUUID().toString();
         String cleanupTokenKey = targetKey + ":request";
         String adminName = adminOpt.get().getUsername();
+        if (tryDurableAdminTransfer(target, adminServer, SectorTransferRequest.ADMIN_SUMMON,
+                adminLocation.toString(), adminName, null,
+                () -> verifiedSource == null || isCurrent(verifiedSource, administrator))) return;
         storePendingTargetAsync(targetKey, adminLocation.toString(), cleanupTokenKey, cleanupToken)
                 .whenComplete((ignored, error) -> {
                     if (error != null) {
@@ -691,6 +698,10 @@ public abstract class NetworkListener extends JedisPubSub {
         String cleanupToken = UUID.randomUUID().toString();
         String cleanupTokenKey = targetKey + ":request";
         RegisteredServer destination = serverOpt.get();
+        String confirmation = Messages.text("network-listener.sent-player", targetName, targetSectorName);
+        if (tryDurableAdminTransfer(targetPlayer, destination, SectorTransferRequest.ADMIN_SEND, null, requesterName, confirmation,
+                () -> verifiedSource == null || isCurrent(verifiedSource, requester)))
+            return;
         storePendingTargetAsync(targetKey, targetSectorName, cleanupTokenKey, cleanupToken)
                 .whenComplete((ignored, error) -> {
                     if (error != null) {
@@ -705,17 +716,43 @@ public abstract class NetworkListener extends JedisPubSub {
                         return;
                     }
                     requestSaveThenTransfer(targetPlayer, destination, requesterName,
-                    Messages.text("network-listener.sent-player", targetName, targetSectorName),
+                    confirmation,
                             targetKey, targetSectorName, cleanupTokenKey, cleanupToken, cleanupToken);
                 });
     }
 
     CompletableFuture<String> handleNettyTransfer(String authenticatedSector, String argument) {
+        if (redisManager == null) return CompletableFuture.completedFuture("rejected");
         return handleTransfer(authenticatedSector, SectorTransferRequest.parse(argument))
                 .thenApply(dispatched -> dispatched ? "dispatched" : "rejected");
     }
 
+    private boolean tryDurableAdminTransfer(Player player, RegisteredServer destination, String kind, String location,
+                                             String requester, String confirmation, java.util.function.BooleanSupplier commandCurrent) {
+        if (durableTransfers == null) return false;
+        String source = player.getCurrentServer().map(connection -> connection.getServerInfo().getName()).orElse("");
+        if (!SectorTransferRequest.isAdminRoute(source, destination.getServerInfo().getName(), kind)) {
+            if (redisManager != null) return false;
+            if (source.equals(destination.getServerInfo().getName()) && confirmation != null)
+                sendMessageToPlayer(requester, confirmation);
+            else sendMessageToPlayer(requester, Messages.text("network-listener.failed-target-connect"));
+            return true;
+        }
+        durableTransfers.requestAdminSave(player, destination, kind, location, commandCurrent).whenComplete((ignored, error) -> {
+            if (error == null) {
+                if (confirmation != null) sendMessageToPlayer(requester, confirmation);
+            } else {
+                logger.warn("Administrative transfer of {} could not be confirmed", player.getUsername(), error);
+                sendMessageToPlayer(requester, Messages.text("network-listener.failed-player-save"));
+            }
+        });
+        return true;
+    }
+
     private CompletableFuture<Boolean> handleTransfer(String authenticatedSector, SectorTransferRequest request) {
+        if (SectorTransferRequest.RESPAWN.equals(request.exit()) || SectorTransferRequest.RETURN_TO_SPAWN.equals(request.exit())
+                || SectorTransferRequest.WARMUP.equals(request.exit()) || SectorTransferRequest.isAdminKind(request.exit()))
+            return CompletableFuture.completedFuture(false);
         UUID uuid = request.player();
         UUID transferId = request.operation();
         String targetServerName = request.destination();
@@ -1194,7 +1231,7 @@ public abstract class NetworkListener extends JedisPubSub {
             case WEATHER, TIME, RELOAD_MESSAGES, DEATH, WAYPOINT, GUILD_DELETED, ALERT, GLOBAL_SPAWN_CHANGED ->
                     Integer.toString(sectorStats.relay(query));
             case SHUTDOWN_ACTION, SHUTDOWN_ACK, MODERATION, MAINTENANCE, SECTOR_TRANSFER, TPA_LOCAL, TPA_WARMUP,
-                 ADMIN_TP_REQUEST, ADMIN_TP_LOOKUP, TRANSFER_SAVE, TRANSFER_SESSION, DURABLE_SEAM ->
+                 ADMIN_TP_REQUEST, ADMIN_TP_LOOKUP, TRANSFER_SAVE, TRANSFER_SESSION, DURABLE_SEAM, DURABLE_RETURN, DURABLE_ADMIN_SAVE ->
                     throw new IllegalArgumentException("Unexpected proxy control request");
         };
     }

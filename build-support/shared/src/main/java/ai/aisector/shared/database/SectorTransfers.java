@@ -1,5 +1,6 @@
 package ai.aisector.shared.database;
 
+import ai.aisector.shared.net.SectorTransferRequest;
 import com.mongodb.ErrorCategory;
 import com.mongodb.MongoWriteException;
 import com.mongodb.ReadConcern;
@@ -31,7 +32,11 @@ public final class SectorTransfers {
             if (!validSector(source) || !validSector(destination) || source.equalsIgnoreCase(destination)) {
                 throw new IllegalArgumentException("Invalid sector route");
             }
-            if (!"-".equals(exit) && !"spawn-button".equals(exit) && !"spawn-warmup".equals(exit)) {
+            if (!"-".equals(exit) && !SectorTransferRequest.isSpawnExit(exit)
+                    && !SectorTransferRequest.isRespawnRoute(source, destination, exit)
+                    && !SectorTransferRequest.isReturnToSpawn(source, destination, exit)
+                    && !SectorTransferRequest.isDurableWarmup(source, destination, exit)
+                    && !SectorTransferRequest.isAdminRoute(source, destination, exit)) {
                 throw new IllegalArgumentException("Invalid Spawn exit");
             }
         }
@@ -62,6 +67,8 @@ public final class SectorTransfers {
     public CompletableFuture<Boolean> prepare(Route route, UUID predecessor, Payload payload) {
         if (route.operation().equals(predecessor)) throw new IllegalArgumentException("Operation reused as predecessor");
         Objects.requireNonNull(payload);
+        if (payload.snapshot() == null && !SectorTransferRequest.isAdminRoute(route.source(), route.destination(), route.exit()))
+            throw new IllegalArgumentException("Only a proxy save request may reserve a transfer without a snapshot");
         var row = new Document("_id", route.player().toString()).append("operation", route.operation().toString())
                 .append("sourceSession", route.sourceSession().toString()).append("source", route.source())
                 .append("destination", route.destination()).append("exit", route.exit())
@@ -84,7 +91,18 @@ public final class SectorTransfers {
     }
 
     public CompletableFuture<Boolean> startRouting(Route route) {
-        return transition(route, Phase.PREPARED, Updates.set("phase", Phase.ROUTING.name()));
+        return update(Filters.and(match(route, Phase.PREPARED), Filters.ne("payload.snapshot", null)),
+                Updates.set("phase", Phase.ROUTING.name()));
+    }
+
+    public CompletableFuture<Boolean> attachAdminSnapshot(Route route, String snapshot, String target) {
+        if (!SectorTransferRequest.isAdminRoute(route.source(), route.destination(), route.exit())
+                || snapshot == null || snapshot.isBlank())
+            throw new IllegalArgumentException("Invalid snapshot for administrative transfer");
+        new Payload(snapshot, target, null); // enforce the complete BSON payload budget
+        return update(Filters.and(match(route, Phase.PREPARED), Filters.eq("payload.snapshot", null),
+                        Filters.eq("payload.target", target)),
+                Updates.set("payload.snapshot", snapshot));
     }
 
     public CompletableFuture<Boolean> cancelPrepared(Route route) {
@@ -93,7 +111,18 @@ public final class SectorTransfers {
 
     /** Only after Velocity establishes that the switch failed and that the source session still owns the player. */
     public CompletableFuture<Boolean> cancelFailedRoute(Route route) {
+        if (SectorTransferRequest.isReturnToSpawn(route.source(), route.destination(), route.exit()))
+            return CompletableFuture.completedFuture(false);
         return transition(route, Phase.ROUTING, terminal(Phase.CANCELLED));
+    }
+
+    /** A random landing failed before the destination claimed or applied the snapshot. */
+    public CompletableFuture<Boolean> redirectFailedLanding(Route route) {
+        if (!SectorTransferRequest.resolvesGameLanding(route.source(), route.destination(), route.exit()))
+            return CompletableFuture.completedFuture(false);
+        return transition(route, Phase.ROUTING, Updates.combine(Updates.set("source", route.destination()),
+                Updates.set("destination", "Spawn"), Updates.set("exit", SectorTransferRequest.RETURN_TO_SPAWN),
+                Updates.unset("payload.target")));
     }
 
     public CompletableFuture<Boolean> claim(Route route, String sector, UUID destinationSession) {

@@ -28,7 +28,8 @@ public final class TelemetryServer implements AutoCloseable {
     public static final long SAMPLE_TTL_NANOS = TimeUnit.SECONDS.toNanos(20);
     private static final long VANISH_TTL_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final AttributeKey<VanishSample> VANISH = AttributeKey.valueOf("sectorVanish");
-    private static final AttributeKey<Long> DURABLE_SEAMS = AttributeKey.valueOf("sectorDurableSeams");
+    private record TransferCapability(int version, long receivedAt) {}
+    private static final AttributeKey<TransferCapability> DURABLE_SEAMS = AttributeKey.valueOf("sectorDurableSeams");
     private record VanishSample(VanishPresence roster, long received) {}
     private final MultiThreadIoEventLoopGroup io = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
     private final Channel listener;
@@ -79,7 +80,7 @@ public final class TelemetryServer implements AutoCloseable {
                                         return;
                                     }
                                     if (message instanceof SectorTelemetry sample) {
-                                        channel.attr(DURABLE_SEAMS).set(sample.durableSeams() ? System.nanoTime() : null);
+                                        channel.attr(DURABLE_SEAMS).set(new TransferCapability(sample.transferVersion(), System.nanoTime()));
                                         measurement.accept(sector, sample);
                                     }
                                     if (message instanceof PlayerPresence snapshot) presence.accept(sector, snapshot);
@@ -141,21 +142,22 @@ public final class TelemetryServer implements AutoCloseable {
 
     public InetSocketAddress address() { return (InetSocketAddress) listener.localAddress(); }
 
-    public CompletableFuture<Boolean> durableSeamsAvailable(String source, String destination) {
+    public CompletableFuture<Boolean> durableSeamsAvailable(String source, String destination, int minimumVersion) {
         var result = new CompletableFuture<Boolean>();
         try {
-            listener.eventLoop().execute(() -> result.complete(durableSeamsAvailable(source) && durableSeamsAvailable(destination)));
+            listener.eventLoop().execute(() -> result.complete(
+                    transfersAvailable(source, minimumVersion) && transfersAvailable(destination, minimumVersion)));
         } catch (java.util.concurrent.RejectedExecutionException closing) {
             result.complete(false);
         }
         return result;
     }
 
-    private boolean durableSeamsAvailable(String sector) {
+    private boolean transfersAvailable(String sector, int minimumVersion) {
         Channel channel = active.get(sector);
         if (channel == null || !channel.isActive()) return false;
-        Long sample = channel.attr(DURABLE_SEAMS).get();
-        return sample != null && System.nanoTime() - sample < SAMPLE_TTL_NANOS;
+        var sample = channel.attr(DURABLE_SEAMS).get();
+        return sample != null && sample.version() >= minimumVersion && System.nanoTime() - sample.receivedAt() < SAMPLE_TTL_NANOS;
     }
 
     public void broadcast(PlayerPresence snapshot) {

@@ -62,7 +62,9 @@ public final class BanLoginListener {
     private java.util.concurrent.CompletableFuture<String> checkLogin(UUID uuid, String name, String ip) {
         if (mongoBans != null) {
             // Until the transfer rewrite, new sessions must clear the old Redis snapshot as before.
-            return redis.deleteAsync("player:data:" + uuid).thenCompose(ignored -> mongoBans.active(uuid, ip))
+            var cleared = redis == null ? java.util.concurrent.CompletableFuture.completedFuture(null)
+                    : redis.deleteAsync("player:data:" + uuid);
+            return cleared.thenCompose(ignored -> mongoBans.active(uuid, ip))
                     .thenApply(ban -> ban == null ? null : formatBan(
                             ban.type().equals("ip") ? Messages.text("moderation.login-ban-ip")
                                     : Messages.text("moderation.login-ban", name),
