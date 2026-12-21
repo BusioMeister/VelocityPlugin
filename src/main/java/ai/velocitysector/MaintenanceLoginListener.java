@@ -8,11 +8,11 @@ import org.slf4j.Logger;
 import java.util.concurrent.TimeUnit;
 
 public final class MaintenanceLoginListener {
-    private final RedisManager redis;
+    private final MaintenanceStore access;
     private final Logger logger;
 
-    public MaintenanceLoginListener(RedisManager redis, Logger logger) {
-        this.redis = redis;
+    public MaintenanceLoginListener(MaintenanceStore access, Logger logger) {
+        this.access = access;
         this.logger = logger;
     }
 
@@ -23,10 +23,7 @@ public final class MaintenanceLoginListener {
         }
 
         String uuid = event.getPlayer().getUniqueId().toString();
-        return EventTask.withContinuation(continuation -> redis.executeAsync(jedis -> {
-            if (!Boolean.TRUE.equals(jedis.exists("maintenance:enabled"))) return false;
-            return !Boolean.TRUE.equals(jedis.sismember("whitelist:players", uuid));
-        }).orTimeout(4, TimeUnit.SECONDS).whenComplete((deny, error) -> {
+        return EventTask.withContinuation(continuation -> access.denies(uuid).orTimeout(4, TimeUnit.SECONDS).whenComplete((deny, error) -> {
             if (error != null) {
                 logger.warn("Could not verify maintenance whitelist during login; allowing connection: {}",
                         error.getMessage());

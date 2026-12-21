@@ -5,6 +5,7 @@ import ai.aisector.shared.Packet;
 public final class TpaInitiateWarmupPacket implements Packet {
     public static final int ID = 1;
     public String requesterName;
+    public String requesterUuid;
     public String targetServerName;
     public String world;
     public double x;

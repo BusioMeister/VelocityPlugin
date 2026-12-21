@@ -60,6 +60,10 @@
                             </transformers>
                             <relocations>
                                 <relocation>
+                                    <pattern>io.netty</pattern>
+                                    <shadedPattern>ai.aisector.velocity.internal.netty</shadedPattern>
+                                </relocation>
+                                <relocation>
                                     <pattern>redis.clients.jedis</pattern>
                                     <shadedPattern>ai.aisector.velocity.internal.redis</shadedPattern>
                                 </relocation>

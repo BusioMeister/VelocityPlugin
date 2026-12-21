@@ -5,6 +5,7 @@ import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.LoginEvent;
 import com.velocitypowered.api.proxy.Player;
 import ai.aisector.shared.NetworkAddressUtil;
+import ai.aisector.shared.database.NetworkBans;
 import net.kyori.adventure.text.Component;
 import org.slf4j.Logger;
 import redis.clients.jedis.Jedis;
@@ -25,10 +26,12 @@ public final class BanLoginListener {
             + "redis.call('hget', KEYS[1], 'banned_by') or '', expires or '-1'}";
     private final RedisManager redis;
     private final Logger logger;
+    private final NetworkBans mongoBans;
 
-    public BanLoginListener(RedisManager redis, Logger logger) {
+    public BanLoginListener(RedisManager redis, Logger logger, NetworkBans mongoBans) {
         this.redis = redis;
         this.logger = logger;
+        this.mongoBans = mongoBans;
     }
 
     @Subscribe
@@ -43,16 +46,8 @@ public final class BanLoginListener {
                 .map(address -> NetworkAddressUtil.normalizeIpLiteral(address.getHostAddress()).orElse(null))
                 .orElse(null);
 
-        return EventTask.withContinuation(continuation -> redis.executeAsync(jedis -> {
-            // A new login must not inherit a transfer snapshot left behind by a crashed session.
-            // Clearing it here, before Velocity admits the connection, avoids racing Paper's join handler.
-            jedis.del("player:data:" + uuid);
-            String userBan = activeBanMessage(jedis, "ban:user:" + uuid, "bans:users", uuid.toString(),
-                     Messages.text("moderation.login-ban", name));
-            if (userBan != null) return userBan;
-            return ip == null ? null : activeBanMessage(jedis, "ban:ip:" + ip, "bans:ips", ip,
-                     Messages.text("moderation.login-ban-ip"));
-        }).orTimeout(4, TimeUnit.SECONDS).whenComplete((message, error) -> {
+        return EventTask.withContinuation(continuation -> checkLogin(uuid, name, ip)
+                .orTimeout(4, TimeUnit.SECONDS).whenComplete((message, error) -> {
             if (error != null) {
                 logger.error("Could not check bans for {} during login", name, error);
                 event.setResult(LoginEvent.ComponentResult.denied(Component.text(
@@ -62,6 +57,27 @@ public final class BanLoginListener {
             }
             continuation.resume();
         }));
+    }
+
+    private java.util.concurrent.CompletableFuture<String> checkLogin(UUID uuid, String name, String ip) {
+        if (mongoBans != null) {
+            // Until the transfer rewrite, new sessions must clear the old Redis snapshot as before.
+            return redis.deleteAsync("player:data:" + uuid).thenCompose(ignored -> mongoBans.active(uuid, ip))
+                    .thenApply(ban -> ban == null ? null : formatBan(
+                            ban.type().equals("ip") ? Messages.text("moderation.login-ban-ip")
+                                    : Messages.text("moderation.login-ban", name),
+                            ban.reason(), ban.by(), ban.expires()));
+        }
+        return redis.executeAsync(jedis -> {
+            // A new login must not inherit a transfer snapshot left behind by a crashed session.
+            // Clearing it here, before Velocity admits the connection, avoids racing Paper's join handler.
+            jedis.del("player:data:" + uuid);
+            String userBan = activeBanMessage(jedis, "ban:user:" + uuid, "bans:users", uuid.toString(),
+                     Messages.text("moderation.login-ban", name));
+            if (userBan != null) return userBan;
+            return ip == null ? null : activeBanMessage(jedis, "ban:ip:" + ip, "bans:ips", ip,
+                     Messages.text("moderation.login-ban-ip"));
+        });
     }
 
     private String activeBanMessage(Jedis jedis, String key, String indexKey, String indexValue, String prefix) {
@@ -82,6 +98,10 @@ public final class BanLoginListener {
             // Keep malformed active records fail-closed until an administrator repairs them.
             expiresAt = -1;
         }
+        return formatBan(prefix, reason, by, expiresAt);
+    }
+
+    private static String formatBan(String prefix, String reason, String by, long expiresAt) {
         String time = expiresAt == -1 ? Messages.text("moderation.permanent")
                 : Messages.text("moderation.until", Instant.ofEpochMilli(expiresAt));
         return Messages.text("moderation.login-details", prefix, reason.isEmpty() ? Messages.text("moderation.no-reason") : reason,

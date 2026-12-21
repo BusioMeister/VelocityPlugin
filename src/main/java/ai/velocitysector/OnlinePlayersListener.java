@@ -1,6 +1,7 @@
 package ai.velocitysector;
 
 import com.google.gson.Gson;
+import ai.aisector.shared.net.PlayerPresence;
 import com.google.gson.reflect.TypeToken;
 import redis.clients.jedis.JedisPubSub;
 
@@ -46,11 +47,18 @@ public class OnlinePlayersListener extends JedisPubSub {
             for (String playerName : map.values()) {
                 if (playerName == null || !playerName.matches("[A-Za-z0-9_]{1,16}")) return;
             }
-            Set<String> players = new HashSet<>(map.values());
-            sectorOnlinePlayers.put(sector, new SectorSnapshot(Set.copyOf(players), nanoTime.getAsLong()));
+            update(sector, Set.copyOf(map.values()));
         } catch (RuntimeException ignored) {
             // Ignore malformed presence messages and keep the last valid snapshot until it expires.
         }
+    }
+
+    void acceptNetty(String sector, PlayerPresence snapshot) {
+        update(sector, snapshot.names());
+    }
+
+    private void update(String sector, Set<String> players) {
+        sectorOnlinePlayers.put(sector, new SectorSnapshot(players, nanoTime.getAsLong()));
     }
 
     public Set<String> getAllOnlinePlayers() {

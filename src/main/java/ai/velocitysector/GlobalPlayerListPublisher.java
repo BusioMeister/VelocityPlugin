@@ -14,17 +14,21 @@ public class GlobalPlayerListPublisher implements Runnable {
     private final Logger logger;
     private final Gson gson = new Gson();
     private final AtomicLong lastWarningNanos = new AtomicLong();
+    private final SectorStatistics transport;
 
     public GlobalPlayerListPublisher(RedisManager redisManager, OnlinePlayersListener onlinePlayersListener,
-                                     Logger logger) {
+                                     Logger logger, SectorStatistics transport) {
         this.redisManager = redisManager;
         this.onlinePlayersListener = onlinePlayersListener;
         this.logger = logger;
+        this.transport = transport;
     }
 
     @Override
     public void run() {
         Set<String> allPlayers = onlinePlayersListener.getAllOnlinePlayers();
+        transport.publishPresence(allPlayers);
+        if (!transport.readsRedis()) return;
         String jsonPlayerList = gson.toJson(allPlayers);
         redisManager.executeAsync(jedis -> jedis.publish(RedisChannels.GLOBAL_PLAYER_LIST, jsonPlayerList))
                 .exceptionally(error -> {
