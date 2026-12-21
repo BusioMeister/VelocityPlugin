@@ -1,0 +1,17 @@
+diff --git a/proxy-plugin/src/main/java/fr/cupcode/instanttransfer/packet/EntityIdRemapper.java b/proxy-plugin/src/main/java/fr/cupcode/instanttransfer/packet/EntityIdRemapper.java
+index 2451689..c5eb429 100644
+--- a/proxy-plugin/src/main/java/fr/cupcode/instanttransfer/packet/EntityIdRemapper.java
++++ b/proxy-plugin/src/main/java/fr/cupcode/instanttransfer/packet/EntityIdRemapper.java
+@@ -178,9 +178,9 @@ public final class EntityIdRemapper implements PacketListener {
+                 RawEntityIdRewriter.rewriteSelfId((ByteBuf) event.getByteBuf(), state);
+ 
+             } else if (type == PacketType.Play.Server.ENTITY_EQUIPMENT) {
+-                if (irrelevantByPeek(event, state, movementOffset(event, state))) return;
+-                WrapperPlayServerEntityEquipment w = new WrapperPlayServerEntityEquipment(event);
+-                remapSend(event, w.getEntityId(), w::setEntityId, state);
++                // Minecraft 26.3: the equipment wrapper can read the wrong sliced offset
++                // and leave a truncated packet. Change only the leading entity ID.
++                RawEntityIdRewriter.rewriteSelfId((ByteBuf) event.getByteBuf(), state);
+ 
+             } else if (type == PacketType.Play.Server.SET_PASSENGERS) {
+                 WrapperPlayServerSetPassengers w = new WrapperPlayServerSetPassengers(event);

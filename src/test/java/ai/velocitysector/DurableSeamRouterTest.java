@@ -8,7 +8,6 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DurableSeamRouterTest {
@@ -19,11 +18,7 @@ class DurableSeamRouterTest {
         for (var phase : SectorTransfers.Phase.values()) {
             var transfer = new SectorTransfers.Transfer(route, phase, null, null);
             boolean stayed = phase == SectorTransfers.Phase.PREPARED || phase == SectorTransfers.Phase.CANCELLED;
-            assertEquals(stayed ? "GameEast" : "GameWest", DurableSeamRouter.reconnectSector(transfer, true));
-            if (stayed || phase == SectorTransfers.Phase.COMPLETED)
-                assertNull(DurableSeamRouter.reconnectSector(transfer, false));
-            else
-                assertEquals("GameWest", DurableSeamRouter.reconnectSector(transfer, false));
+            assertEquals(stayed ? "GameEast" : "GameWest", DurableSeamRouter.reconnectSector(transfer));
         }
     }
 

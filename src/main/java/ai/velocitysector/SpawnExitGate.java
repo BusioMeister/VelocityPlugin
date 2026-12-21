@@ -15,15 +15,11 @@ import java.util.concurrent.TimeUnit;
 final class SpawnExitGate {
     record Permit(Player player, String target, long expiresAt) { }
     private final String spawn;
-    private final boolean requireDurableTransfers;
     private final Map<UUID, Permit> permits = new ConcurrentHashMap<>();
 
-    SpawnExitGate(String spawn, boolean requireDurableTransfers) {
+    SpawnExitGate(String spawn) {
         this.spawn = spawn;
-        this.requireDurableTransfers = requireDurableTransfers;
     }
-
-    boolean requiresDurableTransfers() { return requireDurableTransfers; }
 
     boolean onSpawn(Player player) {
         return player.getCurrentServer().map(server -> isSpawn(server.getServerInfo().getName())).orElse(false);
@@ -41,7 +37,7 @@ final class SpawnExitGate {
 
     @Subscribe(priority = Short.MIN_VALUE)
     public void onCommand(CommandExecuteEvent event) {
-        if (!requireDurableTransfers || !(event.getCommandSource() instanceof Player)) return;
+        if (!(event.getCommandSource() instanceof Player)) return;
         String command = event.getCommand().stripLeading();
         int end = 0;
         while (end < command.length() && !Character.isWhitespace(command.charAt(end))) end++;
@@ -60,8 +56,7 @@ final class SpawnExitGate {
         var target = event.getResult().getServer().orElse(null);
         if (target == null) return;
         String destination = target.getServerInfo().getName();
-        if (!requiresPermit(source, destination)
-                && (requireDurableTransfers || !onSpawn(player) || isSpawn(destination))) return;
+        if (!requiresPermit(source, destination)) return;
         Permit permit = permits.get(player.getUniqueId());
         if (permit != null && permit.player() == player && permit.expiresAt() - System.nanoTime() > 0
                 && permit.target().equalsIgnoreCase(destination)
@@ -70,8 +65,7 @@ final class SpawnExitGate {
     }
 
     boolean requiresPermit(String source, String destination) {
-        return !source.equalsIgnoreCase(destination)
-                && (requireDurableTransfers || (isSpawn(source) && !isSpawn(destination)));
+        return !source.equalsIgnoreCase(destination);
     }
 
     @Subscribe

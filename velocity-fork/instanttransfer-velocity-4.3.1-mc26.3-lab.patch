@@ -1,0 +1,488 @@
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/BackendPlaySessionHandler.java b/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/BackendPlaySessionHandler.java
+index 37a61d3..622cc87 100644
+--- a/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/BackendPlaySessionHandler.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/BackendPlaySessionHandler.java
+@@ -63,6 +63,7 @@ import com.velocitypowered.proxy.protocol.packet.RemovePlayerInfoPacket;
+ import com.velocitypowered.proxy.protocol.packet.RemoveResourcePackPacket;
+ import com.velocitypowered.proxy.protocol.packet.ResourcePackRequestPacket;
+ import com.velocitypowered.proxy.protocol.packet.ResourcePackResponsePacket;
++import com.velocitypowered.proxy.protocol.packet.RespawnPacket;
+ import com.velocitypowered.proxy.protocol.packet.ServerDataPacket;
+ import com.velocitypowered.proxy.protocol.packet.TabCompleteResponsePacket;
+ import com.velocitypowered.proxy.protocol.packet.TransferPacket;
+@@ -197,6 +198,15 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
+     return false; // forward
+   }
+ 
++  @Override
++  public boolean handle(RespawnPacket packet) {
++    // Seamless switching: the backend itself can move the player across dimensions (portals,
++    // teleports, death respawns) — keep the client's tracked dimension in sync so the next
++    // switch picks zero-screen vs Respawn-fallback correctly.
++    playerSessionHandler.onBackendRespawn(packet);
++    return false; // forward untouched
++  }
++
+   @Override
+   public boolean handle(final ResourcePackRequestPacket packet) {
+     final ResourcePackInfo.Builder builder = new VelocityResourcePackInfo.BuilderImpl(
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/ConfigSessionHandler.java b/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/ConfigSessionHandler.java
+index 904e848..da9cf5f 100644
+--- a/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/ConfigSessionHandler.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/ConfigSessionHandler.java
+@@ -31,6 +31,7 @@ import com.velocitypowered.proxy.VelocityServer;
+ import com.velocitypowered.proxy.connection.MinecraftConnection;
+ import com.velocitypowered.proxy.connection.MinecraftSessionHandler;
+ import com.velocitypowered.proxy.connection.client.ClientConfigSessionHandler;
++import com.velocitypowered.proxy.connection.client.ClientPlaySessionHandler;
+ import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
+ import com.velocitypowered.proxy.connection.player.resourcepack.VelocityResourcePackInfo;
+ import com.velocitypowered.proxy.connection.player.resourcepack.handler.ResourcePackHandler;
+@@ -54,6 +55,7 @@ import com.velocitypowered.proxy.protocol.packet.config.ClientboundCustomReportD
+ import com.velocitypowered.proxy.protocol.packet.config.ClientboundServerLinksPacket;
+ import com.velocitypowered.proxy.protocol.packet.config.CodeOfConductPacket;
+ import com.velocitypowered.proxy.protocol.packet.config.FinishedUpdatePacket;
++import com.velocitypowered.proxy.protocol.packet.config.KnownPacksPacket;
+ import com.velocitypowered.proxy.protocol.packet.config.RegistrySyncPacket;
+ import com.velocitypowered.proxy.protocol.packet.config.StartUpdatePacket;
+ import com.velocitypowered.proxy.protocol.packet.config.TagsUpdatePacket;
+@@ -84,6 +86,13 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   private State state;
+ 
++  /**
++   * Seamless switch mode: when enabled, the client stayed in PLAY (its configuration phase was
++   * skipped), so we must NOT relay the backend's configuration to the client. Instead we answer the
++   * backend ourselves (echo its known packs so it skips registry data) and swallow the rest.
++   */
++  private final boolean seamless;
++
+   /**
+    * Creates the new transition handler.
+    *
+@@ -97,6 +106,14 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+     this.serverConn = serverConn;
+     this.resultFuture = resultFuture;
+     this.state = State.START;
++    // A switch (not the initial login) is happening iff the client is still in the PLAY handler.
++    this.seamless = ClientPlaySessionHandler.canUseSeamless(serverConn.getPlayer(), serverConn)
++        && serverConn.getPlayer().getConnection().getActiveSessionHandler()
++            instanceof ClientPlaySessionHandler;
++    if (this.seamless) {
++      logger.info("[seamless] ConfigSessionHandler in seamless mode for {}",
++          serverConn.getPlayer().getUsername());
++    }
+   }
+ 
+   @Override
+@@ -126,10 +143,27 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   @Override
+   public boolean handle(TagsUpdatePacket packet) {
++    if (seamless) {
++      // Client keeps its existing (identical) tags; don't relay to a client that's still in PLAY.
++      return true;
++    }
+     serverConn.getPlayer().getConnection().write(packet);
+     return true;
+   }
+ 
++  @Override
++  public boolean handle(KnownPacksPacket packet) {
++    if (seamless) {
++      // Echo the backend's known packs back to it: this tells the backend the client already has
++      // these data packs, so it skips sending REGISTRY_DATA entirely. The client, still in PLAY,
++      // keeps the (identical) registries it already had.
++      serverConn.ensureConnected().write(packet);
++      return true;
++    }
++    // Not seamless: let the default relay-to-client behaviour happen.
++    return false;
++  }
++
+   @Override
+   public boolean handle(ClientboundCustomReportDetailsPacket packet) {
+     serverConn.getPlayer().getConnection().write(packet);
+@@ -144,6 +178,11 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   @Override
+   public boolean handle(KeepAlivePacket packet) {
++    if (seamless) {
++      // Client is in PLAY; answer the backend's keep-alive ourselves instead of relaying it.
++      serverConn.ensureConnected().write(packet);
++      return true;
++    }
+     serverConn.getPendingPings().put(packet.getRandomId(), System.nanoTime());
+     serverConn.getPlayer().getConnection().write(packet);
+     return true;
+@@ -235,6 +274,19 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+   public boolean handle(FinishedUpdatePacket packet) {
+     final MinecraftConnection smc = serverConn.ensureConnected();
+     final ConnectedPlayer player = serverConn.getPlayer();
++
++    if (seamless) {
++      // The client stayed in PLAY, so there is no client-side configuration to finish. Just move the
++      // backend connection to PLAY and hand off to the transition handler, which will receive the
++      // backend's JoinGame and perform the in-PLAY server switch.
++      smc.getChannel().pipeline().get(MinecraftVarintFrameDecoder.class).setState(StateRegistry.PLAY);
++      smc.getChannel().pipeline().get(MinecraftDecoder.class).setState(StateRegistry.PLAY);
++      smc.write(FinishedUpdatePacket.INSTANCE);
++      smc.setActiveSessionHandler(StateRegistry.PLAY,
++          new TransitionSessionHandler(server, serverConn, resultFuture));
++      return true;
++    }
++
+     final ClientConfigSessionHandler configHandler = (ClientConfigSessionHandler) player.getConnection().getActiveSessionHandler();
+ 
+     smc.getChannel().pipeline().get(MinecraftVarintFrameDecoder.class).setState(StateRegistry.PLAY);
+@@ -272,6 +324,10 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   @Override
+   public boolean handle(PluginMessagePacket packet) {
++    if (seamless) {
++      // Don't relay backend config-phase plugin messages (brand, etc.) to a PLAY-state client.
++      return true;
++    }
+     if (PluginMessageUtil.isMcBrand(packet)) {
+       serverConn.getPlayer().getConnection().write(
+           PluginMessageUtil.rewriteMinecraftBrand(packet, server.getVersion(),
+@@ -306,6 +362,11 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   @Override
+   public boolean handle(RegistrySyncPacket packet) {
++    if (seamless) {
++      // Client keeps its existing (identical) registries; don't relay to a PLAY-state client.
++      // (Normally the known-packs echo makes the backend skip these entirely.)
++      return true;
++    }
+     serverConn.getPlayer().getConnection().write(packet.retain());
+     return true;
+   }
+@@ -382,6 +443,11 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
+ 
+   @Override
+   public void handleGeneric(MinecraftPacket packet) {
++    if (seamless) {
++      // Swallow any other backend config packet (e.g. UpdateEnabledFeatures): the client stayed in
++      // PLAY and must not receive configuration-state packets.
++      return;
++    }
+     serverConn.getPlayer().getConnection().write(packet);
+   }
+ 
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java b/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
+index beecf3a..7a9c7ec 100644
+--- a/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/connection/client/ClientPlaySessionHandler.java
+@@ -606,9 +606,103 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+    *
+    * @return a future that completes when the switch is complete
+    */
++  /**
++   * Skip the client configuration phase on server switches so the client never leaves PLAY.
++   * This is a purpose-built patched jar, so it defaults to ON; disable with
++   * -Dvelocity.seamlessSwitch=false (or env VELOCITY_SEAMLESS_SWITCH=false).
++   */
++  public static final boolean SEAMLESS_SWITCH =
++      "true".equalsIgnoreCase(System.getProperty("velocity.seamlessSwitch",
++          System.getenv("VELOCITY_SEAMLESS_SWITCH")));
++
++  private boolean seamlessInFlight;
++
++  /** Lab fast path only: the named gameplay halves share the same world and protocol. */
++  public static boolean canUseSeamless(ConnectedPlayer player, @Nullable VelocityServerConnection target) {
++    var source = player.getConnectedServer();
++    if (!SEAMLESS_SWITCH || player.getProtocolVersion() != ProtocolVersion.MINECRAFT_26_3
++        || target == null || source == null) {
++      return false;
++    }
++    String from = source.getServerInfo().getName();
++    String to = target.getServerInfo().getName();
++    return (from.equals("GameWest") && to.equals("GameEast"))
++        || (from.equals("GameEast") && to.equals("GameWest"));
++  }
++
++  /**
++   * Seamless switch flavor. Default (false) = ZERO-SCREEN: send neither JoinGame nor Respawn; the
++   * world morphs in place from the new backend's packets (requires the companion proxy plugin for
++   * ghost cleanup / arrival freeze). Set -Dvelocity.seamlessRespawn=true (or env
++   * VELOCITY_SEAMLESS_RESPAWN=true) for the robust fallback: a same-dimension KEEP_ALL_DATA Respawn
++   * (clean client reset, but a brief "loading terrain" flash while the arrival chunk loads).
++   */
++  public static final boolean SEAMLESS_RESPAWN =
++      "true".equalsIgnoreCase(System.getProperty("velocity.seamlessRespawn",
++          System.getenv("VELOCITY_SEAMLESS_RESPAWN")));
++
++  /**
++   * The entity id the CLIENT believes is its own: set by every JoinGame actually forwarded to the
++   * client, and NOT changed by seamless switches (which forward no JoinGame). Announced together
++   * with the new backend's id over the synthetic "instanttransfer:ids" plugin message, so the
++   * companion proxy plugin can remap entity ids (issue #251).
++   */
++  private int seamlessClientEntityId = -1;
++
++  /**
++   * Dimension type key of the CLIENT's current level, set by every JoinGame/Respawn actually
++   * forwarded. A zero-screen switch only works into the SAME dimension type (sky, fog, world
++   * height are baked into the client level); when the new backend's JoinGame reports a different
++   * one, {@link #doSeamlessClientServerSwitch} falls back to a real Respawn — a correct vanilla
++   * world reload at the cost of a brief loading screen.
++   */
++  private String seamlessClientDimension = null;
++
++  /**
++   * Comparison key for the dimension TYPE of a JoinGame: the string key pre-1.20.5, the registry
++   * id after (registries must be identical across backends anyway — a seamless prerequisite —
++   * so the numeric id compares reliably).
++   */
++  private static String seamlessDimensionKey(JoinGamePacket joinGame) {
++    if (joinGame.getDimensionInfo() != null
++        && joinGame.getDimensionInfo().getRegistryIdentifier() != null
++        && !joinGame.getDimensionInfo().getRegistryIdentifier().isEmpty()) {
++      return joinGame.getDimensionInfo().getRegistryIdentifier();
++    }
++    return "#" + joinGame.getDimension();
++  }
++
++  /**
++   * Called (via BackendPlaySessionHandler) for every backend-relayed Respawn: portals,
++   * {@code /execute in <dim> run tp}, death respawns… all change the client's dimension WITHOUT
++   * any server switch, so the tracked dimension must follow — otherwise the next switch could go
++   * zero-screen ACROSS dimensions (broken world) or needlessly fall back.
++   */
++  public void onBackendRespawn(RespawnPacket respawn) {
++    final String previous = seamlessClientDimension;
++    if (respawn.getDimensionInfo() != null
++        && respawn.getDimensionInfo().getRegistryIdentifier() != null
++        && !respawn.getDimensionInfo().getRegistryIdentifier().isEmpty()) {
++      seamlessClientDimension = respawn.getDimensionInfo().getRegistryIdentifier();
++    } else {
++      seamlessClientDimension = "#" + respawn.getDimension();
++    }
++    logger.info("[seamless] backend respawn for {}: client dimension {} -> {}",
++        player.getUsername(), previous, seamlessClientDimension);
++  }
++
+   public CompletableFuture<Void> doSwitch() {
+     final VelocityServerConnection existingConnection = player.getConnectedServer();
+ 
++    // Seamless applies to BOTH eras: ≥1.20.2 absorbs the configuration phase proxy-side;
++    // <1.20.2 has no config phase and switches purely inside PLAY (JoinGame intercepted in
++    // doSeamlessLegacySwitch). Boss-bar dropping below keeps its own version check.
++    final boolean seamless = canUseSeamless(player, player.getConnectionInFlight());
++    seamlessInFlight = seamless;
++
++    logger.info("[seamless] doSwitch for {}: seamless={} (SEAMLESS_SWITCH flag={})",
++        player.getUsername(), seamless, SEAMLESS_SWITCH);
++
+     if (existingConnection != null) {
+       // Shut down the existing server connection.
+       player.setConnectedServer(null);
+@@ -617,10 +711,12 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+       // Send keep alive to try to avoid timeouts
+       player.sendKeepAlive();
+ 
+-      // Config state clears everything in the client. No need to clear later.
+-      spawned = false;
+-      player.clearPlayerListHeaderAndFooterSilent();
+-      player.getTabList().clearAllSilent();
++      if (!seamless) {
++        // Config state clears everything in the client. No need to clear later.
++        spawned = false;
++        player.clearPlayerListHeaderAndFooterSilent();
++        player.getTabList().clearAllSilent();
++      }
+       if (player.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
+         player.getBossBarManager().dropPackets();
+       } else {
+@@ -628,7 +724,13 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+       }
+     }
+ 
+-    player.switchToConfigState();
++    if (seamless) {
++      // Keep the client in PLAY: the backend's configuration is absorbed proxy-side
++      // (see ConfigSessionHandler seamless mode), so the client never sees a loading screen.
++      configSwitchFuture.complete(null);
++    } else {
++      player.switchToConfigState();
++    }
+ 
+     return configSwitchFuture;
+   }
+@@ -647,6 +749,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+       // The player wasn't spawned in yet, so we don't need to do anything special. Just send
+       // JoinGame.
+       spawned = true;
++      seamlessClientEntityId = joinGame.getEntityId();
++      seamlessClientDimension = seamlessDimensionKey(joinGame);
+       player.getConnection().delayedWrite(joinGame);
+       // Required for Legacy Forge
+       player.getPhase().onFirstJoin(player);
+@@ -658,12 +762,15 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+       // entity IDs and send new dimension information.
+       if (player.getConnection().getType() == ConnectionTypes.LEGACY_FORGE) {
+         this.doSafeClientServerSwitch(joinGame);
++      } else if (seamlessInFlight) {
++        this.doSeamlessClientServerSwitch(joinGame);
+       } else {
+         this.doFastClientServerSwitch(joinGame);
+       }
+     }
+ 
+     destination.setEntityId(joinGame.getEntityId()); // used for sound api
++    seamlessInFlight = false;
+     if (player.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
+       player.getBossBarManager().sendBossBars();
+     } else {
+@@ -711,6 +818,97 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+     destination.completeJoin();
+   }
+ 
++  /**
++   * Seamless switch: the client stays in PLAY. Default (zero-screen) sends NEITHER JoinGame nor
++   * Respawn — the world morphs in place from the new backend's packets, with the companion proxy
++   * plugin handling ghost cleanup, the arrival flight-freeze and entity-id remapping (issue #251,
++   * fed by the synthetic ids plugin message written below). Falls back to a real Respawn when the
++   * destination runs a DIFFERENT dimension type (zero-screen is impossible: the client level's
++   * sky/fog/height are immutable) or when -Dvelocity.seamlessRespawn=true opts into the robust
++   * flavor unconditionally.
++   */
++  private void doSeamlessClientServerSwitch(JoinGamePacket joinGame) {
++    // Announce (client id : new backend id : new gamemode) to the companion proxy plugin, which
++    // intercepts this synthetic plugin message (the client never sees it), swaps entity ids in
++    // play packets, and resyncs the gamemode on arrival (normally carried by JoinGame/Respawn,
++    // which we no longer send — a stale client gamemode desyncs eating, flight, block breaking…).
++    // Written BEFORE anything else so the remap is live before the backend's play packets relay.
++    final int clientId = seamlessClientEntityId >= 0 ? seamlessClientEntityId : joinGame.getEntityId();
++    final String idsPayload = clientId + ":" + joinGame.getEntityId() + ":" + joinGame.getGamemode();
++    player.getConnection().delayedWrite(new PluginMessagePacket("instanttransfer:ids",
++        Unpooled.wrappedBuffer(idsPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++
++    // A zero-screen switch only works into the SAME dimension type: the client keeps its level,
++    // whose sky/fog/height are immutable. If the new backend runs another dimension, fall back to
++    // a real Respawn — the vanilla reload (brief loading screen) with the CORRECT new dimension.
++    final String newDimension = seamlessDimensionKey(joinGame);
++    final boolean crossDimension =
++        seamlessClientDimension != null && !seamlessClientDimension.equals(newDimension);
++    seamlessClientDimension = newDimension;
++
++    if (SEAMLESS_RESPAWN || crossDimension) {
++      // Robust fallback: a Respawn instead of the full JoinGame. Cleanly resets the player (no
++      // ghost entities, no arrival fall damage) and makes the client wait for the landing chunk
++      // before placing the player, at the cost of a brief "loading terrain" flash.
++      // keptData = KEEP_ATTRIBUTES | KEEP_ENTITY_DATA = 0x03.
++      final RespawnPacket respawn = new RespawnPacket(
++          joinGame.getDimension(), joinGame.getPartialHashedSeed(), joinGame.getDifficulty(),
++          joinGame.getGamemode(), joinGame.getLevelType(), (byte) 0x03, joinGame.getDimensionInfo(),
++          joinGame.getPreviousGamemode(), joinGame.getCurrentDimensionData(),
++          joinGame.getLastDeathPosition(), joinGame.getPortalCooldown(), joinGame.getSeaLevel());
++      logger.info("[seamless] doSeamlessClientServerSwitch: respawn(KEEP_ALL_DATA), backend "
++              + "entityId={}{}", joinGame.getEntityId(),
++          crossDimension ? " — CROSS-DIMENSION fallback (dimension " + newDimension + ")" : "");
++      player.getConnection().delayedWrite(respawn);
++      return;
++    }
++    // ZERO-SCREEN mode (default): send neither JoinGame nor Respawn. The client keeps its current
++    // level and the world morphs in place from the new backend's chunks + teleport. The companion
++    // proxy plugin (InstantTransfer) handles ghost cleanup and freezes the player (flight) until
++    // the arrival chunk is delivered; the backend agent guards against fall damage/kick.
++    logger.info("[seamless] doSeamlessClientServerSwitch: zero-screen (no JoinGame/Respawn), "
++        + "backend entityId={}", joinGame.getEntityId());
++  }
++
++  /**
++   * Seamless switch for pre-config-phase protocols (1.13–1.20.1): the entire switch happens in
++   * PLAY. We intercept the backend's JoinGame and BY DEFAULT forward NEITHER it nor any Respawn
++   * — the client keeps its level and entity id; the companion proxy plugin receives the same
++   * synthetic ids announcement as the modern path and drives freeze/ghost-cleanup/remap/
++   * gamemode-resync. Falls back to a real Respawn when the destination runs a DIFFERENT
++   * dimension type or when -Dvelocity.seamlessRespawn=true opts into the robust flavor, exactly
++   * like the modern path.
++   */
++  private void doSeamlessLegacySwitch(JoinGamePacket joinGame) {
++    final int clientId = seamlessClientEntityId >= 0 ? seamlessClientEntityId : joinGame.getEntityId();
++    final String idsPayload = clientId + ":" + joinGame.getEntityId() + ":" + joinGame.getGamemode();
++    player.getConnection().delayedWrite(new PluginMessagePacket("instanttransfer:ids",
++        Unpooled.wrappedBuffer(idsPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++
++    // Same cross-dimension guard as the modern path: a zero-screen morph only works into the
++    // SAME dimension type (the client level's sky/fog/height are immutable); a different
++    // destination dimension falls back to the robust Respawn below.
++    final String newDimension = seamlessDimensionKey(joinGame);
++    final boolean crossDimension =
++        seamlessClientDimension != null && !seamlessClientDimension.equals(newDimension);
++    seamlessClientDimension = newDimension;
++
++    if (SEAMLESS_RESPAWN || crossDimension) {
++      final RespawnPacket respawn = new RespawnPacket(
++          joinGame.getDimension(), joinGame.getPartialHashedSeed(), joinGame.getDifficulty(),
++          joinGame.getGamemode(), joinGame.getLevelType(), (byte) 0x03, joinGame.getDimensionInfo(),
++          joinGame.getPreviousGamemode(), joinGame.getCurrentDimensionData(),
++          joinGame.getLastDeathPosition(), joinGame.getPortalCooldown(), joinGame.getSeaLevel());
++      logger.info("[seamless] doSeamlessLegacySwitch: respawn(KEEP_ALL_DATA), backend "
++              + "entityId={}{}", joinGame.getEntityId(),
++          crossDimension ? " — CROSS-DIMENSION fallback (dimension " + newDimension + ")" : "");
++      player.getConnection().delayedWrite(respawn);
++      return;
++    }
++    logger.info("[seamless] doSeamlessLegacySwitch: zero-screen (PLAY-state), backend entityId={} dimension={}",
++        joinGame.getEntityId(), seamlessClientDimension);
++  }
++
+   private void doFastClientServerSwitch(JoinGamePacket joinGame) {
+     // In order to handle switching to another server, you will need to send two packets:
+     //
+@@ -721,6 +919,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+     // to perform entity ID rewrites, eliminating potential issues from rewriting packets and
+     // improving compatibility with mods.
+     final RespawnPacket respawn = RespawnPacket.fromJoinGame(joinGame);
++    seamlessClientEntityId = joinGame.getEntityId(); // client adopts the new id from this JoinGame
++    seamlessClientDimension = seamlessDimensionKey(joinGame);
+ 
+     if (player.getProtocolVersion().lessThan(ProtocolVersion.MINECRAFT_1_16)) {
+       // Before Minecraft 1.16, we could not switch to the same dimension without sending an
+@@ -738,6 +938,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
+     // same effect but tend to work better with buggier clients (Forge 1.8 in particular).
+ 
+     // Send the JoinGame packet itself, unmodified.
++    seamlessClientEntityId = joinGame.getEntityId(); // client adopts the new id from this JoinGame
++    seamlessClientDimension = seamlessDimensionKey(joinGame);
+     player.getConnection().delayedWrite(joinGame);
+ 
+     // Send a respawn packet in a different dimension.
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/protocol/StateRegistry.java b/proxy/src/main/java/com/velocitypowered/proxy/protocol/StateRegistry.java
+index 1da9c42..eaafee4 100644
+--- a/proxy/src/main/java/com/velocitypowered/proxy/protocol/StateRegistry.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/protocol/StateRegistry.java
+@@ -617,7 +617,7 @@ public enum StateRegistry {
+           map(0x4B, MINECRAFT_1_21_5, true),
+           map(0x50, MINECRAFT_1_21_9, true),
+           map(0x52, MINECRAFT_26_1, true),
+-          map(0x54, MINECRAFT_26_3, true));
++          map(0x54, MINECRAFT_26_3, false));
+       clientbound.register(
+           RemoveResourcePackPacket.class,
+           RemoveResourcePackPacket::new,
+@@ -1190,4 +1190,4 @@ public enum StateRegistry {
+     return new PacketMapping(id, version, lastValidProtocolVersion, encodeOnly);
+   }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/proxy/src/main/java/com/velocitypowered/proxy/protocol/packet/RespawnPacket.java b/proxy/src/main/java/com/velocitypowered/proxy/protocol/packet/RespawnPacket.java
+index d20c253..f84fc19 100644
+--- a/proxy/src/main/java/com/velocitypowered/proxy/protocol/packet/RespawnPacket.java
++++ b/proxy/src/main/java/com/velocitypowered/proxy/protocol/packet/RespawnPacket.java
+@@ -77,6 +77,10 @@ public class RespawnPacket implements MinecraftPacket {
+     return dimension;
+   }
+ 
++  public DimensionInfo getDimensionInfo() {
++    return dimensionInfo;
++  }
++
+   public void setDimension(int dimension) {
+     this.dimension = dimension;
+   }

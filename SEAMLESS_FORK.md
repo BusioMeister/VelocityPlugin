@@ -45,9 +45,9 @@ commit `74e1be2b0fb798b24e74ec9496f99baf8e7aa190`, wskazany przez Bifu.
   Agent Paper używa nieshade'owanego oryginału JAR + zewnętrznego PacketEvents,
   aby nie korzystać z osadzonego API 2.13.0. Oba JAR-y są potrzebne na
   każdym backendzie uczestniczącym w InstantTransfer, w tym na `Spawn`.
-- `tools/runtime/instant_transfer_lab.py`: osobne kopie mapy, porty
-  `25575–25578`, oficjalny klient 26.3, bez dotykania aktywnego proxy.
-  `--sector-platform` uruchamia pełne aiSector z osobnymi Redis i Mongo.
+- Historyczne laboratorium InstantTransfer używało osobnych kopii mapy,
+  portów `25575–25578` i oficjalnego klienta 26.3. Aktualną kopię
+  uruchamia `LASTPLAY.cmd` z nadrzędnego workspace.
   Kładzie ciągłą platformę `50×50` na `Y=140` na obu kopiach, robi zrzuty
   widocznego bordera i sprawdza ruch gracza z klawiatury. Po przejściu
   odczytuje pozycję z docelowego Paper, żeby wykryć zatrzymanie, cofnięcie
@@ -65,8 +65,8 @@ stronę po pierwszym kroku przez granicę. `/spawn`, `/tppos` i przycisk na
 gąbce również dały `0 PLAY`; `/tppos` ze `Spawn` nadal nie pozwala wyjść.
 Dowody: `aisector-layout-live-db7j3scu/RwSEast60a161-instant/results.json`.
 Przed włączeniem zweryfikowano backup światów; zachowano świat i OP.
-`start_layout.py --resume ... --instant` włącza fork; wznowienie bez `--instant`
-wraca do oficjalnego Velocity i odkłada dodane JAR-y poza `plugins/`.
+Poprzednia próba używała osobnego launchera; obecny launcher korzysta
+z przypiętego forka i działa na własnej kopii.
 Nie testowano jeszcze otwartych GUI, walki ani dodatkowych
 backendów. Bramka pary serwerów nie jest dowodem zgodności registry; nie
 wdrażać tego na produkcji na podstawie samego lokalnego smoke.

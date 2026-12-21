@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SpawnExitGateTest {
     @Test void deniesOrdinarySwitchAndOnlyConsumesMatchingSessionAndTargetOnce() {
-        var gate = new SpawnExitGate("Spawn", false);
+        var gate = new SpawnExitGate("Spawn");
         var spawn = server("Spawn");
         var west = server("GameWest");
         var east = server("GameEast");
@@ -30,12 +30,12 @@ class SpawnExitGateTest {
         assertFalse(allowed(gate, otherSession, spawn, west));
         assertTrue(allowed(gate, player, spawn, west));
         assertFalse(allowed(gate, player, spawn, west));
-        assertTrue(allowed(gate, player(uuid, east), east, west));
+        assertFalse(allowed(gate, player(uuid, east), east, west));
         assertTrue(allowed(gate, player(uuid, null), null, spawn));
     }
 
     @Test void durableModeRequiresAPermitForAllBackendSwitches() {
-        var gate = new SpawnExitGate("Spawn", true);
+        var gate = new SpawnExitGate("Spawn");
         var spawn = server("Spawn");
         var west = server("GameWest");
         var east = server("GameEast");

@@ -1,13 +1,12 @@
 # aiSector-Velocity
 
-Dla zamkniętego spawna uruchom proxy z `-Daisector.locked-spawn=Spawn`
-(lub `AISECTOR_LOCKED_SPAWN=Spawn`) razem z odpowiednim profilem backendów.
-Bez tej opcji routing zachowuje poprzednie ustawienia.
+Proxy obsługuje układ `Spawn`, `GameWest` i `GameEast`. Uruchom je z
+pasującymi backendami i plikiem `sector-netty.properties` z mTLS.
 
 Opcjonalny silnik Velocity 4.3.1 dla Minecrafta 26.3 bez ekranów przy
 przejściach między zgodnymi backendami: [SEAMLESS_FORK.md](SEAMLESS_FORK.md).
 
-**Kompletny workspace (shared, audytory, źródła testów runtime i dokumentacja):** [aiSector/WORKSPACE.md](https://github.com/BusioMeister/aiSector/blob/master/WORKSPACE.md). Kod proxy i jego unit tests są w `src/`, wspólne źródła do samodzielnego buildu w `build-support/shared/`.
+**Kompletny workspace (shared, audytory, źródła testów runtime i dokumentacja):** [aiSector/WORKSPACE.md](https://github.com/BusioMeister/aiSector/blob/netty-migration/WORKSPACE.md). Kod proxy i jego unit tests są w `src/`, wspólne źródła do samodzielnego buildu w `build-support/shared/`.
 
 ## Rewrite 2.0 — 2026-11-02
 
@@ -17,13 +16,10 @@ Z samodzielnego klonu uruchom `.\build.ps1` (Windows) lub `sh build.sh` (Linux/m
 
 `build-support/source-manifest.json` zawiera hashe wejść wspólnego modułu. Przy zmianie protokołu publikować oba repozytoria jako zgodny zestaw.
 
-Adresy backendów i forwarding konfiguruj w `velocity.toml`. Redis/Mongo ustawiaj przez JVM properties albo environment:
+Adresy backendów i forwarding konfiguruj w `velocity.toml`. MongoDB ustawiaj przez właściwości JVM albo zmienne środowiskowe:
 
 | JVM property | Environment | Default |
 |---|---|---|
-| `aisector.redis.host` | `AISECTOR_REDIS_HOST` | `127.0.0.1` |
-| `aisector.redis.port` | `AISECTOR_REDIS_PORT` | `6379` |
-| `aisector.redis.password` | `AISECTOR_REDIS_PASSWORD` | empty |
 | `aisector.mongodb.uri` | `AISECTOR_MONGODB_URI` | `mongodb://127.0.0.1:27017` |
 | `aisector.mongodb.database` | `AISECTOR_MONGODB_DATABASE` | `users` |
 

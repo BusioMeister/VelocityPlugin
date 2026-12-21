@@ -27,21 +27,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CompletableFuture;
 
 final class PlannedShutdown implements SimpleCommand {
-    private static final String CHANNEL = "aisector:shutdown:checkpoint";
     private static final Set<String> SECTORS = Set.of("Spawn", "GameWest", "GameEast");
     private static final TextColor ALERT_RED = TextColor.color(0xff3030);
     private static final TextColor COUNTER_RED = TextColor.color(0xff8080);
     private final VelocityPlugin plugin;
     private final ProxyServer proxy;
-    private final RedisManager redis;
     private final Logger log;
     private final SectorStatistics transport;
     private final Map<String, String> nettyStates = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile UUID attempt;
     private volatile boolean draining;
 
-    PlannedShutdown(VelocityPlugin plugin, ProxyServer proxy, RedisManager redis, Logger log, SectorStatistics transport) {
-        this.plugin = plugin; this.proxy = proxy; this.redis = redis; this.log = log;
+    PlannedShutdown(VelocityPlugin plugin, ProxyServer proxy, Logger log, SectorStatistics transport) {
+        this.plugin = plugin; this.proxy = proxy; this.log = log;
         this.transport = transport;
     }
 
@@ -69,7 +67,7 @@ final class PlannedShutdown implements SimpleCommand {
 
     private void awaitFreeze(UUID id, int seconds, long deadline) {
         if (!id.equals(attempt)) return;
-        states(id).orTimeout(1, TimeUnit.SECONDS)
+        states()
                 .whenComplete((states, error) -> {
                     if (!id.equals(attempt)) return;
                     if (error != null || System.nanoTime() >= deadline
@@ -136,7 +134,7 @@ final class PlannedShutdown implements SimpleCommand {
 
     private void check(UUID id, long deadline) {
         if (!id.equals(attempt)) return;
-        states(id).orTimeout(4, TimeUnit.SECONDS)
+        states()
                 .whenComplete((states, error) -> {
                     if (!id.equals(attempt)) return;
                     if (error != null || System.nanoTime() > deadline || SECTORS.stream().anyMatch(s -> "failed".equals(states.get(s)))) {
@@ -174,7 +172,7 @@ final class PlannedShutdown implements SimpleCommand {
 
     synchronized String acceptCheckpointAck(String sector, String payload) {
         ShutdownSignal signal = ShutdownSignal.parse(payload, true);
-        if (transport.readsRedis() || !SECTORS.contains(sector) || !signal.attempt().equals(attempt)
+        if (!SECTORS.contains(sector) || !signal.attempt().equals(attempt)
                 || (signal.phase() == ShutdownSignal.Phase.SAVE && !draining)) {
             throw new IllegalStateException("Checkpoint ACK does not match the active phase");
         }
@@ -182,15 +180,12 @@ final class PlannedShutdown implements SimpleCommand {
         return "ok";
     }
 
-    private CompletableFuture<Long> publish(String payload) {
-        return transport.readsRedis() ? redis.executeAsync(jedis -> jedis.publish(CHANNEL, payload))
-                : transport.sendNotice(ai.aisector.shared.net.SectorQuery.Kind.SHUTDOWN_ACTION, payload, SECTORS)
-                        .thenApply(Integer::longValue);
+    private CompletableFuture<Integer> publish(String payload) {
+        return transport.sendNotice(ai.aisector.shared.net.SectorQuery.Kind.SHUTDOWN_ACTION, payload, SECTORS);
     }
 
-    private CompletableFuture<Map<String, String>> states(UUID id) {
-        return transport.readsRedis() ? redis.executeAsync(jedis -> jedis.hgetAll(CHANNEL + ":" + id))
-                : CompletableFuture.completedFuture(Map.copyOf(nettyStates));
+    private CompletableFuture<Map<String, String>> states() {
+        return CompletableFuture.completedFuture(Map.copyOf(nettyStates));
     }
 
     @Subscribe public void login(LoginEvent event) {

@@ -64,20 +64,19 @@ final class DurableSeamRouter {
 
     CompletableFuture<String> initialRoute(UUID uuid, String name) {
         return transfers.read(uuid).thenCompose(transfer -> {
-            String recorded = reconnectSector(transfer, spawnExitGate.requiresDurableTransfers());
+            String recorded = reconnectSector(transfer);
             if (recorded != null) return CompletableFuture.completedFuture(recorded);
             return persistence.loadAndUpdate(uuid, name);
         });
     }
 
-    static String reconnectSector(SectorTransfers.Transfer transfer, boolean durableOnly) {
+    static String reconnectSector(SectorTransfers.Transfer transfer) {
         if (transfer == null) return null;
         var route = transfer.route();
         if (!allowed(route.source(), route.destination(), route.exit())) return null;
         return switch (transfer.phase()) {
-            case ROUTING, CLAIMED -> route.destination();
-            case COMPLETED -> durableOnly ? route.destination() : null;
-            case PREPARED, CANCELLED -> durableOnly ? route.source() : null;
+            case ROUTING, CLAIMED, COMPLETED -> route.destination();
+            case PREPARED, CANCELLED -> route.source();
         };
     }
 
@@ -153,8 +152,7 @@ final class DurableSeamRouter {
         }
         var route = new SectorTransfers.Route(request.player(), request.operation(), source.generation,
                 sector, request.destination(), request.exit());
-        int version = SectorTransferRequest.isGameSeam(sector, request.destination(), request.exit())
-                ? SectorTelemetry.SEAMS_ONLY : SectorTelemetry.ALL_ROUTES;
+        int version = SectorTelemetry.ALL_ROUTES;
         return transport.durableSeamsAvailable(sector, request.destination(), version)
                 .thenCompose(ready -> ready && current(source) && adminCommandCurrent(route)
                         ? transfers.startRouting(route) : CompletableFuture.completedFuture(false))
@@ -242,7 +240,7 @@ final class DurableSeamRouter {
         notice.addProperty("uuid", route.player().toString());
         notice.addProperty("requestId", route.operation().toString());
         notice.addProperty("cancelled", true);
-        return transport.sendNotice(SectorQuery.Kind.TRANSFER_SAVE, notice.toString(), Set.of(route.source()));
+        return transport.sendNotice(SectorQuery.Kind.TRANSFER_CANCEL, notice.toString(), Set.of(route.source()));
     }
 
     private boolean current(Source source) {

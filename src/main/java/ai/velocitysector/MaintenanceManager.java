@@ -1,7 +1,6 @@
 package ai.velocitysector;
 
 import com.velocitypowered.api.proxy.ProxyServer;
-import ai.aisector.shared.RedisChannels;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.title.Title;
@@ -18,9 +17,7 @@ import java.util.function.Supplier;
 
 public final class MaintenanceManager {
     private final Object plugin;
-    private final RedisManager redis;
     private final MaintenanceStore access;
-    private final boolean legacyEvents;
     private final ProxyServer proxy;
     private final Logger logger;
     private volatile boolean maintenanceEnabled;
@@ -30,12 +27,9 @@ public final class MaintenanceManager {
     private CompletableFuture<Void> stateOperations = CompletableFuture.completedFuture(null);
     private ScheduledTask task;
 
-    public MaintenanceManager(Object plugin, RedisManager redis, ProxyServer proxy, Logger logger,
-                              MaintenanceStore access, boolean legacyEvents) {
+    public MaintenanceManager(Object plugin, ProxyServer proxy, Logger logger, MaintenanceStore access) {
         this.plugin = plugin;
-        this.redis = redis;
         this.access = access;
-        this.legacyEvents = legacyEvents;
         this.proxy = proxy;
         this.logger = logger;
         long initialStateVersion = stateVersion.get();
@@ -67,7 +61,6 @@ public final class MaintenanceManager {
                     Title.Times.times(Duration.ofMillis(200), Duration.ofMillis(1000), Duration.ofMillis(200))
             )));
 
-            if (left == 5 && legacyEvents) publish(RedisChannels.MAINTENANCE_PREPARE, "{}");
             if (left == 0) {
                 cancel();
                 enableMaintenanceAndKick(thisCountdown);
@@ -162,11 +155,4 @@ public final class MaintenanceManager {
         return next;
     }
 
-    private void publish(String channel, String message) {
-        redis.executeAsync(jedis -> jedis.publish(channel, message))
-                .exceptionally(error -> {
-                    logger.warn("Could not publish maintenance event {}", channel, error);
-                    return null;
-                });
-    }
 }

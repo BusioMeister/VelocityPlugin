@@ -1,6 +1,5 @@
 package ai.velocitysector;
 
-import ai.aisector.shared.RedisChannels;
 import com.google.inject.Inject;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
@@ -21,13 +20,11 @@ import java.nio.file.Path;
 
 @Plugin(id = "velocitysector", name = "VelocitySector", version = "2.0.0", description = "Plugin zarządzający przenoszeniem graczy między sektorami")
 public class VelocityPlugin {
-    private static final int MAX_REDIS_MESSAGE_CHARS = 1_048_576;
 
     private final ProxyServer proxy;
     private final Logger logger;
     private final Path dataDirectory;
 
-    private RedisManager redisManager;
     private MongoDBManager mongoDBManager;
     private PlayerSectorPersistence playerSectorPersistence;
     private OnlinePlayersListener onlinePlayersListener;
@@ -69,53 +66,20 @@ public class VelocityPlugin {
             logger.error("Could not configure sector telemetry; VelocitySector will not start", error);
             return;
         }
-        boolean redisEnabled = Boolean.parseBoolean(System.getProperty("aisector.redis.enabled", "true"));
-        if (!redisEnabled && sectorStatistics.readsRedis()) throw new IllegalStateException("Running without Redis requires Netty mode");
-        String redisHost = System.getProperty("aisector.redis.host",
-                System.getenv().getOrDefault("AISECTOR_REDIS_HOST", "127.0.0.1"));
-        int redisPort = Integer.parseInt(System.getProperty("aisector.redis.port",
-                System.getenv().getOrDefault("AISECTOR_REDIS_PORT", "6379")));
-        String redisPassword = System.getProperty("aisector.redis.password",
-                System.getenv().getOrDefault("AISECTOR_REDIS_PASSWORD", ""));
-        if (redisEnabled) redisManager = new RedisManager(redisHost, redisPort, redisPassword,
-                message -> logger.warn("{}", message));
-        if (sectorStatistics.readsRedis()) redisManager.subscribe(new redis.clients.jedis.JedisPubSub() {
-            @Override public void onMessage(String channel, String request) {
-                if (!Messages.RELOAD_CHANNEL.equals(channel) || request == null || request.length() != 36) return;
-                try {
-                    java.util.UUID.fromString(request);
-                    Messages.reload();
-                } catch (IllegalArgumentException | java.io.IOException error) {
-                    logger.warn("Could not apply network message reload", error);
-                }
-            }
-        }, Messages.RELOAD_CHANNEL);
         String mongoUri = System.getProperty("aisector.mongodb.uri",
                 System.getenv().getOrDefault("AISECTOR_MONGODB_URI", "mongodb://127.0.0.1:27017"));
         String mongoDatabase = System.getProperty("aisector.mongodb.database",
                 System.getenv().getOrDefault("AISECTOR_MONGODB_DATABASE", "users"));
         mongoDBManager = new MongoDBManager(mongoUri, mongoDatabase);
-        boolean mongoBans = Boolean.parseBoolean(System.getProperty("aisector.moderation.mongo",
-                System.getenv().getOrDefault("AISECTOR_MODERATION_MONGO", "false")));
-        if (mongoBans && sectorStatistics.readsRedis()) throw new IllegalStateException("Mongo bans require sector Netty mode");
-        var bans = mongoBans ? new ai.aisector.shared.database.NetworkBans(mongoDBManager) : null;
-        boolean mongoMaintenance = Boolean.getBoolean("aisector.maintenance.mongo");
-        var maintenanceStore = new MaintenanceStore(redisManager,
-                mongoMaintenance ? new ai.aisector.shared.database.MaintenanceAccess(mongoDBManager) : null);
+        var bans = new ai.aisector.shared.database.NetworkBans(mongoDBManager);
+        var maintenanceStore = new MaintenanceStore(new ai.aisector.shared.database.MaintenanceAccess(mongoDBManager));
         String lockedSpawn = System.getProperty("aisector.locked-spawn",
-                System.getenv().getOrDefault("AISECTOR_LOCKED_SPAWN", ""));
-        if (!lockedSpawn.isEmpty() && !PlayerSectorPersistence.isValidSectorName(lockedSpawn))
-            throw new IllegalArgumentException("Invalid aisector.locked-spawn name");
-        SpawnExitGate spawnExitGate = new SpawnExitGate(lockedSpawn, !redisEnabled);
-        playerSectorPersistence = new PlayerSectorPersistence(mongoDBManager, lockedSpawn.isEmpty() ? "Sector1" : lockedSpawn);
-        boolean mongoSeams = Boolean.getBoolean("aisector.transfer.mongo-seams");
-        if (mongoSeams && (sectorStatistics.readsRedis() || !"Spawn".equals(lockedSpawn)))
-            throw new IllegalStateException("Mongo seams require Netty mode and the locked Spawn layout");
-        if (!redisEnabled && (!mongoBans || !mongoMaintenance || !mongoSeams))
-            throw new IllegalStateException("Running without Redis requires Mongo moderation, maintenance and durable transfers");
-        var durableSeams = mongoSeams ? new DurableSeamRouter(proxy, new ai.aisector.shared.database.SectorTransfers(mongoDBManager),
-                sectorStatistics, playerSectorPersistence, spawnExitGate, logger) : null;
-        if (sectorStatistics.readsRedis()) redisManager.psubscribe(onlinePlayersListener, RedisChannels.ONLINE_PLAYERS_PATTERN);
+                 System.getenv().getOrDefault("AISECTOR_LOCKED_SPAWN", "Spawn"));
+        if (!"Spawn".equals(lockedSpawn)) throw new IllegalArgumentException("LastPlay requires the locked Spawn layout");
+        SpawnExitGate spawnExitGate = new SpawnExitGate(lockedSpawn);
+        playerSectorPersistence = new PlayerSectorPersistence(mongoDBManager, lockedSpawn);
+        var durableSeams = new DurableSeamRouter(proxy, new ai.aisector.shared.database.SectorTransfers(mongoDBManager),
+                sectorStatistics, playerSectorPersistence, spawnExitGate, logger);
 
         CommandMeta meta = proxy.getCommandManager()
                 .metaBuilder("vwhitelist")
@@ -125,15 +89,14 @@ public class VelocityPlugin {
         whitelistCommand = new WhitelistCommand(proxy, this, maintenanceStore, mongoDBManager);
         proxy.getCommandManager().register(meta, whitelistCommand);
 
-        NetworkListener networkListener = new NetworkListener(proxy, redisManager, mongoDBManager, tpaRequests,
-                onlinePlayersListener, logger, spawnExitGate, sectorStatistics, durableSeams) {};
-        var plannedShutdown = new PlannedShutdown(this, proxy, redisManager, logger, sectorStatistics);
+        NetworkListener networkListener = new NetworkListener(proxy, tpaRequests,
+                 onlinePlayersListener, logger, spawnExitGate, sectorStatistics, durableSeams);
+        var plannedShutdown = new PlannedShutdown(this, proxy, logger, sectorStatistics);
         sectorStatistics.routeQueries((sector, query) -> {
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.TRANSFER_SESSION
                     || query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_SEAM
                     || query.kind() == ai.aisector.shared.net.SectorQuery.Kind.DURABLE_RETURN) {
-                if (durableSeams == null || shuttingDown)
-                    throw new IllegalStateException("Durable seams are unavailable");
+                if (shuttingDown) throw new IllegalStateException("Sector transfers are unavailable");
                 if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.TRANSFER_SESSION)
                     return java.util.concurrent.CompletableFuture.completedFuture(
                             durableSeams.sourceSession(sector, java.util.UUID.fromString(query.argument())));
@@ -142,25 +105,19 @@ public class VelocityPlugin {
                         ? durableSeams.returnToSpawn(sector, request)
                         : durableSeams.dispatch(sector, request);
             }
-            if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.SECTOR_TRANSFER) {
-                if (sectorStatistics.readsRedis() || shuttingDown)
-                    throw new IllegalStateException("Netty sector transfer unavailable");
-                return networkListener.handleNettyTransfer(sector, query.argument());
-            }
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.ADMIN_TP_REQUEST) {
-                if (sectorStatistics.readsRedis() || shuttingDown)
+                if (shuttingDown)
                     throw new IllegalStateException("Netty admin teleport unavailable");
                 return networkListener.handleNettyAdminTeleportRequest(sector, query.argument());
             }
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.SHUTDOWN_ACK)
                 return java.util.concurrent.CompletableFuture.completedFuture(plannedShutdown.acceptCheckpointAck(sector, query.argument()));
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.MAINTENANCE) {
-                if (sectorStatistics.readsRedis()) throw new IllegalStateException("Netty maintenance control disabled");
                 handleMaintenance(query.argument());
                 return java.util.concurrent.CompletableFuture.completedFuture("1");
             }
             if (query.kind() == ai.aisector.shared.net.SectorQuery.Kind.MODERATION) {
-                if (sectorStatistics.readsRedis() || shuttingDown)
+                if (shuttingDown)
                     throw new IllegalStateException("Netty moderation unavailable");
                 var payload = com.google.gson.JsonParser.parseString(query.argument()).getAsJsonObject();
                 var announcement = moderationAnnouncement(payload.getAsJsonObject("broadcast"));
@@ -181,18 +138,6 @@ public class VelocityPlugin {
             }
             return java.util.concurrent.CompletableFuture.completedFuture(result);
         });
-        if (redisEnabled) redisManager.subscribe(
-                networkListener,
-                 RedisChannels.LEGACY_TP_REQUEST,
-                 RedisChannels.INVSEE_REQUEST, RedisChannels.BAN_BROADCAST,
-                 RedisChannels.BAN_KICK, RedisChannels.PACKET
-        );
-        if (sectorStatistics.readsRedis()) redisManager.subscribe(new redis.clients.jedis.JedisPubSub() {
-            @Override public void onMessage(String channel, String message) { networkListener.onMessage(channel, message); }
-        }, RedisChannels.SECTOR_STATS, RedisChannels.GUI_DATA_REQUEST, RedisChannels.SECTOR_REQUEST,
-                RedisChannels.SECTOR_TRANSFER, RedisChannels.TPA_REQUEST, RedisChannels.TPA_ACCEPT,
-                RedisChannels.ADMIN_TP_REQUEST, RedisChannels.ADMIN_LOCATION_RESPONSE,
-                RedisChannels.SUMMON_REQUEST, RedisChannels.SEND_REQUEST, RedisChannels.SAVE_PLAYER_DATA_ACK);
 
 
         proxy.getChannelRegistrar().register(VelocityGlobalChat.CHANNEL);
@@ -202,64 +147,25 @@ public class VelocityPlugin {
         proxy.getEventManager().register(this, new FixedTabLayout());
         proxy.getEventManager().register(this, spawnExitGate);
         proxy.getEventManager().register(this,
-                new PlayerDisconnectListener(playerSectorPersistence, logger, tpaRequests, networkListener));
-        if (durableSeams != null) {
-            proxy.getEventManager().register(this, durableSeams);
-            logger.info("Mongo seam transfers enabled for GameWest and GameEast.");
-        }
-        proxy.getEventManager().register(this, durableSeams == null
-                ? new PlayerJoinVelocityListener(this, playerSectorPersistence, proxy, logger)
-                : new PlayerJoinVelocityListener(durableSeams::initialRoute, proxy, logger));
+                new PlayerDisconnectListener(playerSectorPersistence, logger, tpaRequests));
+        proxy.getEventManager().register(this, durableSeams);
+        proxy.getEventManager().register(this, new PlayerJoinVelocityListener(durableSeams::initialRoute, proxy, logger));
         proxy.getEventManager().register(this, new VelocityGlobalChat(proxy, logger));
         proxy.getEventManager().register(this, plannedShutdown);
         proxy.getCommandManager().register(proxy.getCommandManager().metaBuilder("redeploy-stop").plugin(this).build(), plannedShutdown);
         logger.info("Planned shutdown checkpoints enabled.");
         proxy.getEventManager().register(this, new TabCompleteListener(onlinePlayersListener));
-        proxy.getEventManager().register(this, new BanLoginListener(redisManager, logger, bans));
+        proxy.getEventManager().register(this, new BanLoginListener(logger, bans));
         proxy.getEventManager().register(this, new MaintenanceLoginListener(maintenanceStore, logger));
 
 
-        maintenanceManager = new MaintenanceManager(this, redisManager, proxy, logger, maintenanceStore,
-                sectorStatistics.readsRedis());
+        maintenanceManager = new MaintenanceManager(this, proxy, logger, maintenanceStore);
 
         // 4) Publikacja globalnej listy graczy (jak dotąd)
         globalPlayerPublisherTask = proxy.getScheduler()
-                .buildTask(this, new GlobalPlayerListPublisher(redisManager, onlinePlayersListener, logger, sectorStatistics))
+                .buildTask(this, () -> sectorStatistics.publishPresence(onlinePlayersListener.getAllOnlinePlayers()))
                 .repeat(3L, TimeUnit.SECONDS)
                 .schedule();
-
-        // 5) Subskrypcja sterowania przerwą techniczną
-        if (sectorStatistics.readsRedis()) redisManager.subscribe(new redis.clients.jedis.JedisPubSub() {
-            @Override public void onMessage(String channel, String message) {
-                if (!RedisChannels.MAINTENANCE_TOGGLE.equals(channel)) return;
-                if (message == null || message.length() > MAX_REDIS_MESSAGE_CHARS) {
-                    logger.warn("Ignoring empty or oversized maintenance toggle message");
-                    return;
-                }
-                try {
-                    handleMaintenance(message);
-                } catch (RuntimeException exception) {
-                    logger.warn("Ignoring malformed maintenance toggle message: {}", exception.getMessage());
-                }
-            }
-        }, RedisChannels.MAINTENANCE_TOGGLE);
-
-        // Mongo moderation sends its effects through the Netty proxy request.
-        if (!mongoBans) redisManager.subscribe(new redis.clients.jedis.JedisPubSub() {
-            @Override public void onMessage(String channel, String message) {
-                if (message == null || message.length() > MAX_REDIS_MESSAGE_CHARS) {
-                    logger.warn("Ignoring empty or oversized ban control message on {}", channel);
-                    return;
-                }
-                try {
-                    var data = com.google.gson.JsonParser.parseString(message).getAsJsonObject();
-                    if (RedisChannels.BAN_BROADCAST.equals(channel)) announceModeration(moderationAnnouncement(data));
-                    else if (RedisChannels.BAN_KICK.equals(channel)) disconnectModerationTarget(moderationKick(data));
-                } catch (RuntimeException exception) {
-                    logger.warn("Ignoring malformed ban message on channel {}: {}", channel, exception.getMessage());
-                }
-            }
-        }, RedisChannels.BAN_BROADCAST, RedisChannels.BAN_KICK);
 
         logger.info("Uruchomiono cykliczne wysyłanie globalnej listy graczy.");
     }
@@ -328,10 +234,6 @@ public class VelocityPlugin {
         if (maintenanceManager != null) {
             maintenanceManager.close();
             maintenanceManager = null;
-        }
-        if (redisManager != null) {
-            redisManager.close();
-            logger.info("Zamknięto połączenie z Redis.");
         }
         if (mongoDBManager != null) {
             mongoDBManager.close();
