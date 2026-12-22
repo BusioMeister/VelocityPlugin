@@ -110,15 +110,21 @@ class TelemetryTransportTest {
         try (var server = server(new InetSocketAddress("127.0.0.1", 0), readings)) {
             try (var client = new TelemetryClient(destination(server), clientTls(backend), ignored -> {})) {
                 assertNotNull(publishUntilReceived(client, readings, 5_000));
-                assertFalse(server.durableSeamsAvailable("GameEast", "GameEast").get(5, TimeUnit.SECONDS));
-                client.publish(new SectorTelemetry(19.8, 1024, true));
-                assertEquals(new SectorTelemetry(19.8, 1024, true), readings.poll(5, TimeUnit.SECONDS).telemetry());
-                assertTrue(server.durableSeamsAvailable("GameEast", "GameEast").get(5, TimeUnit.SECONDS));
-                assertFalse(server.durableSeamsAvailable("GameEast", "GameWest").get(5, TimeUnit.SECONDS));
+                assertFalse(server.durableSeamsAvailable("GameEast", "GameEast", SectorTelemetry.SEAMS_ONLY).get(5, TimeUnit.SECONDS));
+                var seams = new SectorTelemetry(19.8, 1024, SectorTelemetry.SEAMS_ONLY);
+                client.publish(seams);
+                assertEquals(seams, readings.poll(5, TimeUnit.SECONDS).telemetry());
+                assertTrue(server.durableSeamsAvailable("GameEast", "GameEast", SectorTelemetry.SEAMS_ONLY).get(5, TimeUnit.SECONDS));
+                assertFalse(server.durableSeamsAvailable("GameEast", "GameEast", SectorTelemetry.ALL_ROUTES).get(5, TimeUnit.SECONDS));
+                var allRoutes = new SectorTelemetry(19.8, 1024, SectorTelemetry.ALL_ROUTES);
+                client.publish(allRoutes);
+                assertEquals(allRoutes, readings.poll(5, TimeUnit.SECONDS).telemetry());
+                assertTrue(server.durableSeamsAvailable("GameEast", "GameEast", SectorTelemetry.ALL_ROUTES).get(5, TimeUnit.SECONDS));
+                assertFalse(server.durableSeamsAvailable("GameEast", "GameWest", SectorTelemetry.ALL_ROUTES).get(5, TimeUnit.SECONDS));
             }
             try (var replacement = new TelemetryClient(destination(server), clientTls(backend), ignored -> {})) {
                 assertNotNull(publishUntilReceived(replacement, readings, 5_000));
-                assertFalse(server.durableSeamsAvailable("GameEast", "GameEast").get(5, TimeUnit.SECONDS));
+                assertFalse(server.durableSeamsAvailable("GameEast", "GameEast", SectorTelemetry.SEAMS_ONLY).get(5, TimeUnit.SECONDS));
             }
         }
     }
@@ -161,7 +167,7 @@ class TelemetryTransportTest {
         var request = new SectorTransferRequest(UUID.randomUUID(), "GameWest", "-", UUID.randomUUID());
         try (var server = asyncServer(new InetSocketAddress("127.0.0.1", 0), readings, new LinkedBlockingQueue<>(),
                      (sector, query) -> {
-                         if (query.kind() == SectorQuery.Kind.SECTOR_TRANSFER) {
+                          if (query.kind() == SectorQuery.Kind.DURABLE_SEAM) {
                              accepted.add(sector + "/" + query.argument());
                              return claim;
                          }
@@ -169,13 +175,13 @@ class TelemetryTransportTest {
                      });
              var client = new TelemetryClient(destination(server), clientTls(backend), ignored -> {})) {
             assertNotNull(publishUntilReceived(client, readings, 5_000));
-            var dispatch = client.query(SectorQuery.Kind.SECTOR_TRANSFER, request.encode());
+             var dispatch = client.query(SectorQuery.Kind.DURABLE_SEAM, request.encode());
             assertEquals("GameEast/" + request.encode(), accepted.poll(5, TimeUnit.SECONDS));
             assertFalse(dispatch.isDone());
             assertEquals("probe", client.query(SectorQuery.Kind.PLAYER_SECTOR, "Player").get(5, TimeUnit.SECONDS));
             claim.complete("dispatched");
             assertEquals("dispatched", dispatch.get(5, TimeUnit.SECONDS));
-            var invalid = client.query(SectorQuery.Kind.SECTOR_TRANSFER, request.encode() + ":extra");
+             var invalid = client.query(SectorQuery.Kind.DURABLE_SEAM, request.encode() + ":extra");
             assertThrows(java.util.concurrent.ExecutionException.class, () -> invalid.get(5, TimeUnit.SECONDS));
             assertNull(accepted.poll());
         }
@@ -209,7 +215,7 @@ class TelemetryTransportTest {
         var attempt = java.util.UUID.randomUUID();
         try (var server = server(new InetSocketAddress("127.0.0.1", 0), readings, new LinkedBlockingQueue<>(),
                      (sector, query) -> {
-                         if (query.kind() != SectorQuery.Kind.SHUTDOWN_ACK && query.kind() != SectorQuery.Kind.TRANSFER_SAVE_ACK)
+                          if (query.kind() != SectorQuery.Kind.SHUTDOWN_ACK)
                              throw new IllegalArgumentException();
                          replies.add(sector + "/" + query.argument());
                          return "ok";
@@ -228,12 +234,10 @@ class TelemetryTransportTest {
                 assertEquals(0, server.send(warmup, Set.of("GameWest")).get(5, TimeUnit.SECONDS));
                 assertEquals(1, server.send(warmup, Set.of("GameEast")).get(5, TimeUnit.SECONDS));
                 assertEquals(warmup, received.poll(5, TimeUnit.SECONDS));
-                String saveRequest = "{\"requestId\":\"" + attempt + "\"}";
-                var save = new SectorNotice(SectorQuery.Kind.TRANSFER_SAVE, saveRequest);
+                 String saveRequest = "{\"requestId\":\"" + attempt + "\",\"cancelled\":true}";
+                 var save = new SectorNotice(SectorQuery.Kind.TRANSFER_CANCEL, saveRequest);
                 assertEquals(1, server.send(save, Set.of("GameEast")).get(5, TimeUnit.SECONDS));
                 assertEquals(save, received.poll(5, TimeUnit.SECONDS));
-                assertEquals("ok", client.query(SectorQuery.Kind.TRANSFER_SAVE_ACK, saveRequest).get(5, TimeUnit.SECONDS));
-                assertEquals("GameEast/" + saveRequest, replies.poll(5, TimeUnit.SECONDS));
                 assertThrows(IllegalArgumentException.class, () -> ShutdownSignal.parse("save:" + attempt + ":ready", true));
             }
         }

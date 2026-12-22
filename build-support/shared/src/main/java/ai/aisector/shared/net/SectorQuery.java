@@ -8,10 +8,10 @@ public record SectorQuery(UUID id, Kind kind, String argument) {
     public enum Kind {
         SECTOR_GUI(1), ONLINE_UUID(2), WEATHER(3), TIME(4), RELOAD_MESSAGES(5), DEATH(6), WAYPOINT(7),
         SHUTDOWN_ACTION(8), SHUTDOWN_ACK(9), MODERATION(10), MAINTENANCE(11),
-        GUILD_CHANGED(12), GUILD_DELETED(13), PLAYER_SECTOR(14), SECTOR_TRANSFER(15), ALERT(16),
+         GUILD_CHANGED(12), GUILD_DELETED(13), PLAYER_SECTOR(14), ALERT(16),
         TPA_REQUEST(17), TPA_ACCEPT(18), TPA_LOCAL(19), TPA_WARMUP(20),
         ADMIN_TP_REQUEST(21), ADMIN_TP_LOOKUP(22), ADMIN_TP_LOCATION(23), SUMMON_REQUEST(24), SEND_REQUEST(25),
-        TRANSFER_SAVE(26), TRANSFER_SAVE_ACK(27), TRANSFER_SESSION(28), DURABLE_SEAM(29), GLOBAL_SPAWN_CHANGED(30),
+         TRANSFER_CANCEL(26), TRANSFER_SESSION(28), DURABLE_SEAM(29), GLOBAL_SPAWN_CHANGED(30),
         DURABLE_RETURN(31), DURABLE_ADMIN_SAVE(32);
 
         static final int MAX_ARGUMENT_BYTES = 2_048;
@@ -34,7 +34,6 @@ public record SectorQuery(UUID id, Kind kind, String argument) {
                 case 12 -> GUILD_CHANGED;
                 case 13 -> GUILD_DELETED;
                 case 14 -> PLAYER_SECTOR;
-                case 15 -> SECTOR_TRANSFER;
                 case 16 -> ALERT;
                 case 17 -> TPA_REQUEST;
                 case 18 -> TPA_ACCEPT;
@@ -45,8 +44,7 @@ public record SectorQuery(UUID id, Kind kind, String argument) {
                 case 23 -> ADMIN_TP_LOCATION;
                 case 24 -> SUMMON_REQUEST;
                 case 25 -> SEND_REQUEST;
-                case 26 -> TRANSFER_SAVE;
-                case 27 -> TRANSFER_SAVE_ACK;
+                 case 26 -> TRANSFER_CANCEL;
                 case 28 -> TRANSFER_SESSION;
                 case 29 -> DURABLE_SEAM;
                 case 30 -> GLOBAL_SPAWN_CHANGED;
@@ -59,7 +57,7 @@ public record SectorQuery(UUID id, Kind kind, String argument) {
         public boolean isNotice() {
             return switch (this) {
                 case WEATHER, TIME, RELOAD_MESSAGES, DEATH, WAYPOINT, SHUTDOWN_ACTION, GUILD_CHANGED, GUILD_DELETED, ALERT,
-                     TPA_LOCAL, TPA_WARMUP, ADMIN_TP_LOOKUP, TRANSFER_SAVE, GLOBAL_SPAWN_CHANGED, DURABLE_ADMIN_SAVE -> true;
+                      TPA_LOCAL, TPA_WARMUP, ADMIN_TP_LOOKUP, TRANSFER_CANCEL, GLOBAL_SPAWN_CHANGED, DURABLE_ADMIN_SAVE -> true;
                 default -> false;
             };
         }
@@ -77,9 +75,9 @@ public record SectorQuery(UUID id, Kind kind, String argument) {
                 case MODERATION -> argument.length() <= 2_048 && !argument.isBlank();
                 case GUILD_CHANGED -> argument.matches("[A-Za-z0-9_-]{1,64}:[A-Z0-9]{2,5}");
                 case GUILD_DELETED, ALERT -> argument.length() <= 1024 && !argument.isBlank();
-                case SECTOR_TRANSFER, DURABLE_SEAM, DURABLE_RETURN, DURABLE_ADMIN_SAVE -> SectorTransferRequest.parse(argument) != null;
+                 case DURABLE_SEAM, DURABLE_RETURN, DURABLE_ADMIN_SAVE -> SectorTransferRequest.parse(argument) != null;
                 case TPA_REQUEST, ADMIN_TP_REQUEST, ADMIN_TP_LOOKUP -> argument.length() <= 256 && !argument.isBlank();
-                case SEND_REQUEST, TRANSFER_SAVE, TRANSFER_SAVE_ACK -> argument.length() <= 512 && !argument.isBlank();
+                 case SEND_REQUEST, TRANSFER_CANCEL -> argument.length() <= 512 && !argument.isBlank();
                 case TPA_ACCEPT, TPA_LOCAL, TPA_WARMUP, ADMIN_TP_LOCATION, SUMMON_REQUEST ->
                         argument.length() <= 1024 && !argument.isBlank();
                 case GLOBAL_SPAWN_CHANGED -> "changed".equals(argument);

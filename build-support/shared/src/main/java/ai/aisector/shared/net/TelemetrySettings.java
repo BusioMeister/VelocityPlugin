@@ -12,30 +12,21 @@ import java.nio.file.Path;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.util.Locale;
 import java.util.Properties;
 
 public final class TelemetrySettings {
-    public enum Mode { REDIS, SHADOW, NETTY }
-
     private final Path directory;
     private final Properties config = new Properties();
-    private final Mode mode;
 
     public TelemetrySettings(Path directory) throws IOException {
         this.directory = directory;
         Path file = directory.resolve("sector-netty.properties");
-        if (Files.notExists(file)) {
-            mode = Mode.REDIS;
-        } else {
-            try (var reader = Files.newBufferedReader(file)) {
-                config.load(reader);
-            }
-            mode = Mode.valueOf(config.getProperty("mode", "redis").strip().toUpperCase(Locale.ROOT));
+        try (var reader = Files.newBufferedReader(file)) {
+            config.load(reader);
         }
+        if (!"netty".equalsIgnoreCase(config.getProperty("mode", "netty").strip()))
+            throw new IllegalArgumentException("Only Netty sector transport is supported");
     }
-
-    public Mode mode() { return mode; }
 
     public InetSocketAddress endpoint() {
         int port = Integer.parseInt(required("port"));
