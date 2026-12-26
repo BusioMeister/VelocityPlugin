@@ -14,22 +14,18 @@ public final class PlayerDisconnectListener {
     private final PlayerSectorPersistence playerSectorPersistence;
     private final Logger logger;
     private final Map<UUID, PendingTpaRequest> tpaRequests;
-    private final NetworkListener networkListener;
 
     public PlayerDisconnectListener(PlayerSectorPersistence playerSectorPersistence, Logger logger,
-                                    Map<UUID, PendingTpaRequest> tpaRequests,
-                                    NetworkListener networkListener) {
+                                    Map<UUID, PendingTpaRequest> tpaRequests) {
         this.playerSectorPersistence = playerSectorPersistence;
         this.logger = logger;
         this.tpaRequests = tpaRequests;
-        this.networkListener = networkListener;
     }
 
     @Subscribe
     public void onPlayerDisconnect(DisconnectEvent event) {
         Player player = event.getPlayer();
         UUID playerUuid = player.getUniqueId();
-        networkListener.cancelPendingTransfer(playerUuid);
         tpaRequests.remove(playerUuid);
         tpaRequests.forEach((targetUuid, request) -> {
             if (request.requesterUuid().equals(playerUuid)) {

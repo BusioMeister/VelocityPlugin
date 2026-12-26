@@ -26,11 +26,6 @@
             <scope>provided</scope>
         </dependency>
         <dependency>
-            <groupId>redis.clients</groupId>
-            <artifactId>jedis</artifactId>
-            <version>${jedis.version}</version>
-        </dependency>
-        <dependency>
             <groupId>com.google.code.gson</groupId>
             <artifactId>gson</artifactId>
             <version>${gson.version}</version>
@@ -60,8 +55,8 @@
                             </transformers>
                             <relocations>
                                 <relocation>
-                                    <pattern>redis.clients.jedis</pattern>
-                                    <shadedPattern>ai.aisector.velocity.internal.redis</shadedPattern>
+                                    <pattern>io.netty</pattern>
+                                    <shadedPattern>ai.aisector.velocity.internal.netty</shadedPattern>
                                 </relocation>
                                 <relocation>
                                     <pattern>com.google.gson</pattern>

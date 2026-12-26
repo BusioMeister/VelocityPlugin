@@ -2,6 +2,7 @@ package ai.velocitysector;
 
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.command.CommandExecuteEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
@@ -16,7 +17,9 @@ final class SpawnExitGate {
     private final String spawn;
     private final Map<UUID, Permit> permits = new ConcurrentHashMap<>();
 
-    SpawnExitGate(String spawn) { this.spawn = spawn; }
+    SpawnExitGate(String spawn) {
+        this.spawn = spawn;
+    }
 
     boolean onSpawn(Player player) {
         return player.getCurrentServer().map(server -> isSpawn(server.getServerInfo().getName())).orElse(false);
@@ -33,17 +36,36 @@ final class SpawnExitGate {
     void revoke(Permit permit) { permits.remove(permit.player().getUniqueId(), permit); }
 
     @Subscribe(priority = Short.MIN_VALUE)
+    public void onCommand(CommandExecuteEvent event) {
+        if (!(event.getCommandSource() instanceof Player)) return;
+        String command = event.getCommand().stripLeading();
+        int end = 0;
+        while (end < command.length() && !Character.isWhitespace(command.charAt(end))) end++;
+        String label = command.substring(0, end);
+        if (label.equalsIgnoreCase("server") || label.equalsIgnoreCase("velocity:server"))
+            event.setResult(CommandExecuteEvent.CommandResult.denied());
+    }
+
+    @Subscribe(priority = Short.MIN_VALUE)
     public void onConnect(ServerPreConnectEvent event) {
         Player player = event.getPlayer();
         var previous = event.getPreviousServer();
-        if ((previous == null || !isSpawn(previous.getServerInfo().getName())) && !onSpawn(player)) return;
+        if (previous == null) previous = player.getCurrentServer().map(connection -> connection.getServer()).orElse(null);
+        if (previous == null) return;
+        String source = previous.getServerInfo().getName();
         var target = event.getResult().getServer().orElse(null);
-        if (target == null || isSpawn(target.getServerInfo().getName())) return;
+        if (target == null) return;
+        String destination = target.getServerInfo().getName();
+        if (!requiresPermit(source, destination)) return;
         Permit permit = permits.get(player.getUniqueId());
         if (permit != null && permit.player() == player && permit.expiresAt() - System.nanoTime() > 0
-                && permit.target().equalsIgnoreCase(target.getServerInfo().getName())
+                && permit.target().equalsIgnoreCase(destination)
                 && permits.remove(player.getUniqueId(), permit)) return;
         event.setResult(ServerPreConnectEvent.ServerResult.denied());
+    }
+
+    boolean requiresPermit(String source, String destination) {
+        return !source.equalsIgnoreCase(destination);
     }
 
     @Subscribe

@@ -1,6 +1,6 @@
 package ai.velocitysector;
 
-import com.velocitypowered.api.command.CommandSource;
+import ai.aisector.shared.database.PrivateMessagePreferences;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -12,12 +12,12 @@ import java.util.UUID;
 public class ReplyCommand implements SimpleCommand {
 
     private final ProxyServer proxy;
-    private final RedisManager redisManager;
+    private final PrivateMessagePreferences preferences;
     private final Map<UUID, UUID> lastMessagerMap;
 
-    public ReplyCommand(ProxyServer proxy, RedisManager redisManager, Map<UUID, UUID> lastMessagerMap) {
+    public ReplyCommand(ProxyServer proxy, PrivateMessagePreferences preferences, Map<UUID, UUID> lastMessagerMap) {
         this.proxy = proxy;
-        this.redisManager = redisManager;
+        this.preferences = preferences;
         this.lastMessagerMap = lastMessagerMap;
     }
 
@@ -57,11 +57,7 @@ public class ReplyCommand implements SimpleCommand {
         }
         UUID senderUuid = sender.getUniqueId();
         boolean permissionBypass = sender.hasPermission("aisector.wyjebane.bypass");
-        redisManager.executeAsync(jedis -> {
-            boolean senderBypass = permissionBypass || jedis.exists("bypass_pm:" + sender.getUniqueId());
-            boolean targetDisabled = jedis.exists("pm_disabled:" + target.getUniqueId());
-            return targetDisabled && !senderBypass;
-        }).whenComplete((targetDisabled, error) -> {
+        preferences.blocks(targetUuid, senderUuid, permissionBypass).whenComplete((targetDisabled, error) -> {
             Player currentSender = proxy.getPlayer(senderUuid).orElse(null);
             if (currentSender != sender) return;
             if (error != null) {

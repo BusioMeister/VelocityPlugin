@@ -1,7 +1,6 @@
 package ai.velocitysector;
 
 import com.velocitypowered.api.proxy.ProxyServer;
-import ai.aisector.shared.RedisChannels;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.title.Title;
@@ -14,12 +13,11 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Function;
-import redis.clients.jedis.Jedis;
+import java.util.function.Supplier;
 
 public final class MaintenanceManager {
     private final Object plugin;
-    private final RedisManager redis;
+    private final MaintenanceStore access;
     private final ProxyServer proxy;
     private final Logger logger;
     private volatile boolean maintenanceEnabled;
@@ -29,18 +27,18 @@ public final class MaintenanceManager {
     private CompletableFuture<Void> stateOperations = CompletableFuture.completedFuture(null);
     private ScheduledTask task;
 
-    public MaintenanceManager(Object plugin, RedisManager redis, ProxyServer proxy, Logger logger) {
+    public MaintenanceManager(Object plugin, ProxyServer proxy, Logger logger, MaintenanceStore access) {
         this.plugin = plugin;
-        this.redis = redis;
+        this.access = access;
         this.proxy = proxy;
         this.logger = logger;
         long initialStateVersion = stateVersion.get();
-        enqueueStateOperation(jedis -> Boolean.TRUE.equals(jedis.exists("maintenance:enabled")))
+        enqueueStateOperation(access::read)
                 .whenComplete((enabled, error) -> {
                     if (error != null) {
-                        logger.warn("Could not load maintenance state from Redis", error);
+                        logger.warn("Could not load maintenance state", error);
                     } else if (stateVersion.get() == initialStateVersion) {
-                        maintenanceEnabled = Boolean.TRUE.equals(enabled);
+                        maintenanceEnabled = enabled.enabled();
                     }
                 });
     }
@@ -63,7 +61,6 @@ public final class MaintenanceManager {
                     Title.Times.times(Duration.ofMillis(200), Duration.ofMillis(1000), Duration.ofMillis(200))
             )));
 
-            if (left == 5) publish(RedisChannels.MAINTENANCE_PREPARE, "{}");
             if (left == 0) {
                 cancel();
                 enableMaintenanceAndKick(thisCountdown);
@@ -76,12 +73,12 @@ public final class MaintenanceManager {
         countdownVersion.incrementAndGet();
         cancel();
         long thisStateVersion = stateVersion.incrementAndGet();
-        CompletableFuture<Long> write = enqueueStateOperation(jedis -> jedis.del("maintenance:enabled"));
+        var write = enqueueStateOperation(() -> access.enabled(false));
         CompletableFuture<Boolean> completed = new CompletableFuture<>();
         write
                 .whenComplete((ignored, error) -> {
                     if (error != null) {
-                        logger.error("Could not disable maintenance in Redis", error);
+                        logger.error("Could not disable maintenance", error);
                         completed.completeExceptionally(error);
                     } else if (stateVersion.get() == thisStateVersion) {
                         maintenanceEnabled = false;
@@ -100,11 +97,7 @@ public final class MaintenanceManager {
     private synchronized void enableMaintenanceAndKick(long thisCountdown) {
         if (closed || countdownVersion.get() != thisCountdown) return;
         long thisStateVersion = stateVersion.incrementAndGet();
-        enqueueStateOperation(jedis -> {
-            Set<String> entries = jedis.smembers("whitelist:players");
-            jedis.set("maintenance:enabled", "1");
-            return entries;
-        }).whenComplete((entries, error) -> {
+        enqueueStateOperation(() -> access.enabled(true)).whenComplete((snapshot, error) -> {
             if (error != null) {
                 logger.error("Could not load the maintenance whitelist; players were not kicked", error);
                 return;
@@ -113,7 +106,7 @@ public final class MaintenanceManager {
             maintenanceEnabled = true;
 
             Set<UUID> keep = new HashSet<>();
-            for (String entry : entries) {
+            for (String entry : snapshot.entries()) {
                 try {
                     keep.add(UUID.fromString(entry));
                 } catch (IllegalArgumentException ignored) {
@@ -155,18 +148,11 @@ public final class MaintenanceManager {
         }
     }
 
-    private synchronized <T> CompletableFuture<T> enqueueStateOperation(Function<Jedis, T> operation) {
+    private synchronized <T> CompletableFuture<T> enqueueStateOperation(Supplier<CompletableFuture<T>> operation) {
         CompletableFuture<T> next = stateOperations.handle((ignored, error) -> null)
-                .thenCompose(ignored -> redis.executeAsync(operation));
+                .thenCompose(ignored -> operation.get());
         stateOperations = next.handle((ignored, error) -> null);
         return next;
     }
 
-    private void publish(String channel, String message) {
-        redis.executeAsync(jedis -> jedis.publish(channel, message))
-                .exceptionally(error -> {
-                    logger.warn("Could not publish maintenance event {}", channel, error);
-                    return null;
-                });
-    }
 }

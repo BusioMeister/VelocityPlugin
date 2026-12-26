@@ -1,23 +1,17 @@
 package ai.velocitysector;
 
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
-import redis.clients.jedis.JedisPubSub;
+import ai.aisector.shared.net.PlayerPresence;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
-public class OnlinePlayersListener extends JedisPubSub {
+public class OnlinePlayersListener {
     private static final long DEFAULT_SNAPSHOT_TTL_NANOS = TimeUnit.SECONDS.toNanos(15);
-    private static final int MAX_SNAPSHOT_CHARS = 65_536;
-    private static final int MAX_SECTORS = 256;
-    private static final int MAX_PLAYERS_PER_SECTOR = 1_000;
 
     private record SectorSnapshot(Set<String> players, long receivedAtNanos) { }
 
-    private final Gson gson = new Gson();
     private final Map<String, SectorSnapshot> sectorOnlinePlayers = new ConcurrentHashMap<>();
     private final long snapshotTtlNanos;
     private final LongSupplier nanoTime;
@@ -32,25 +26,12 @@ public class OnlinePlayersListener extends JedisPubSub {
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     }
 
-    @Override
-    public void onPMessage(String pattern, String channel, String message) {
-        if (channel == null || !channel.startsWith("sector-online:")
-                || message == null || message.length() > MAX_SNAPSHOT_CHARS) return;
+    void acceptNetty(String sector, PlayerPresence snapshot) {
+        update(sector, snapshot.names());
+    }
 
-        String sector = channel.substring("sector-online:".length());
-        if (sector.isBlank() || sector.length() > 128
-                || (sectorOnlinePlayers.size() >= MAX_SECTORS && !sectorOnlinePlayers.containsKey(sector))) return;
-        try {
-            Map<String, String> map = gson.fromJson(message, new TypeToken<Map<String, String>>(){}.getType());
-            if (map == null || map.size() > MAX_PLAYERS_PER_SECTOR) return;
-            for (String playerName : map.values()) {
-                if (playerName == null || !playerName.matches("[A-Za-z0-9_]{1,16}")) return;
-            }
-            Set<String> players = new HashSet<>(map.values());
-            sectorOnlinePlayers.put(sector, new SectorSnapshot(Set.copyOf(players), nanoTime.getAsLong()));
-        } catch (RuntimeException ignored) {
-            // Ignore malformed presence messages and keep the last valid snapshot until it expires.
-        }
+    private void update(String sector, Set<String> players) {
+        sectorOnlinePlayers.put(sector, new SectorSnapshot(players, nanoTime.getAsLong()));
     }
 
     public Set<String> getAllOnlinePlayers() {

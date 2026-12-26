@@ -1,19 +1,21 @@
 package ai.velocitysector;
 
 import org.junit.jupiter.api.Test;
+import ai.aisector.shared.net.PlayerPresence;
 
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class OnlinePlayersListenerTest {
     @Test
     void keepsValidSnapshotUntilItsLeaseExpires() {
         AtomicLong clock = new AtomicLong(1_000L);
         OnlinePlayersListener listener = new OnlinePlayersListener(100L, clock::get);
-        listener.onPMessage("sector-online:*", "sector-online:Sector1", "{\"uuid\":\"Alice\"}");
+        listener.acceptNetty("Sector1", new PlayerPresence(Set.of("Alice")));
 
         assertEquals(Set.of("Alice"), listener.getOnlinePlayersInSector("Sector1"));
         assertEquals("Sector1", listener.getPlayerSector("alice"));
@@ -28,25 +30,24 @@ class OnlinePlayersListenerTest {
     }
 
     @Test
-    void malformedMessageDoesNotReplaceLastGoodSnapshot() {
+    void newSnapshotReplacesDepartedPlayers() {
         AtomicLong clock = new AtomicLong(10L);
         OnlinePlayersListener listener = new OnlinePlayersListener(100L, clock::get);
-        listener.onPMessage("sector-online:*", "sector-online:Sector2", "{\"uuid\":\"Bob\"}");
+        listener.acceptNetty("Sector2", new PlayerPresence(Set.of("Bob")));
         clock.set(20L);
 
-        listener.onPMessage("sector-online:*", "sector-online:Sector2", "not-json");
+        listener.acceptNetty("Sector2", new PlayerPresence(Set.of("Alice")));
 
-        assertEquals(Set.of("Bob"), listener.getOnlinePlayersInSector("Sector2"));
+        assertEquals(Set.of("Alice"), listener.getOnlinePlayersInSector("Sector2"));
     }
 
     @Test
     void rejectsOversizedOrInvalidSnapshotWithoutReplacingLastGoodData() {
         OnlinePlayersListener listener = new OnlinePlayersListener(100L, () -> 20L);
-        listener.onPMessage("sector-online:*", "sector-online:Sector3", "{\"uuid\":\"Alice\"}");
+        listener.acceptNetty("Sector3", new PlayerPresence(Set.of("Alice")));
 
-        listener.onPMessage("sector-online:*", "sector-online:Sector3", "{\"uuid\":\"a-name-longer-than-16\"}");
-        listener.onPMessage("sector-online:*", "sector-online:" + "S".repeat(129), "{}");
-        listener.onPMessage("sector-online:*", "sector-online:Sector3", "x".repeat(65_537));
+        assertThrows(IllegalArgumentException.class,
+                () -> listener.acceptNetty("Sector3", new PlayerPresence(Set.of("a-name-longer-than-16"))));
 
         assertEquals(Set.of("Alice"), listener.getOnlinePlayersInSector("Sector3"));
     }
@@ -54,8 +55,8 @@ class OnlinePlayersListenerTest {
     @Test
     void ambiguousNameAcrossSectorsDoesNotProduceArbitraryRoute() {
         OnlinePlayersListener listener = new OnlinePlayersListener(100L, () -> 20L);
-        listener.onPMessage("sector-online:*", "sector-online:Sector1", "{\"one\":\"Alice\"}");
-        listener.onPMessage("sector-online:*", "sector-online:Sector2", "{\"two\":\"alice\"}");
+        listener.acceptNetty("Sector1", new PlayerPresence(Set.of("Alice")));
+        listener.acceptNetty("Sector2", new PlayerPresence(Set.of("alice")));
 
         assertNull(listener.getPlayerSector("Alice"));
     }
@@ -63,7 +64,8 @@ class OnlinePlayersListenerTest {
     @Test
     void rejectsNamesOutsideMinecraftUsernameAlphabet() {
         OnlinePlayersListener listener = new OnlinePlayersListener(100L, () -> 20L);
-        listener.onPMessage("sector-online:*", "sector-online:Sector1", "{\"one\":\"Alice!\"}");
+        assertThrows(IllegalArgumentException.class,
+                () -> listener.acceptNetty("Sector1", new PlayerPresence(Set.of("Alice!"))));
 
         assertEquals(Set.of(), listener.getOnlinePlayersInSector("Sector1"));
     }

@@ -17,18 +17,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static com.mongodb.client.model.Filters.eq;
 
 public final class WhitelistCommand implements SimpleCommand {
-    private static final String WHITELIST_KEY = "whitelist:players";
 
     private final ProxyServer proxy;
     private final Object pluginOwner;
-    private final RedisManager redis;
+    private final MaintenanceStore access;
     private final MongoDBManager mongo;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    public WhitelistCommand(ProxyServer proxy, Object pluginOwner, RedisManager redis, MongoDBManager mongo) {
+    public WhitelistCommand(ProxyServer proxy, Object pluginOwner, MaintenanceStore access, MongoDBManager mongo) {
         this.proxy = proxy;
         this.pluginOwner = pluginOwner;
-        this.redis = redis;
+        this.access = access;
         this.mongo = mongo;
     }
 
@@ -72,11 +71,7 @@ public final class WhitelistCommand implements SimpleCommand {
         String input = args[1];
         resolveUuid(input).thenCompose(uuid -> {
             if (uuid.isEmpty()) return CompletableFuture.completedFuture(Optional.<UUID>empty());
-            return redis.executeAsync(jedis -> {
-                if (action.equals("add")) jedis.sadd(WHITELIST_KEY, uuid.get().toString());
-                else jedis.srem(WHITELIST_KEY, uuid.get().toString());
-                return uuid;
-            });
+            return access.change(uuid.get(), action.equals("add")).thenApply(ignored -> uuid);
         }).whenComplete((uuid, error) -> {
             scheduleResponse(source, () -> {
             if (error != null) {
@@ -93,7 +88,7 @@ public final class WhitelistCommand implements SimpleCommand {
     }
 
     private void listEntries(CommandSource source) {
-        redis.executeAsync(jedis -> jedis.smembers(WHITELIST_KEY)).whenComplete((entries, error) -> {
+        access.read().thenApply(ai.aisector.shared.database.MaintenanceAccess.Snapshot::entries).whenComplete((entries, error) -> {
             scheduleResponse(source, () -> {
             if (error != null) {
                 source.sendMessage(Component.text(Messages.text("whitelist-command.nie-udalo-sie-odczytac-whitelisty")));
@@ -112,8 +107,7 @@ public final class WhitelistCommand implements SimpleCommand {
     }
 
     private void showStatus(CommandSource source) {
-        redis.executeAsync(jedis -> new WhitelistStatus(
-                Boolean.TRUE.equals(jedis.exists("maintenance:enabled")), jedis.scard(WHITELIST_KEY)))
+        access.read().thenApply(snapshot -> new WhitelistStatus(snapshot.enabled(), snapshot.entries().size()))
                 .whenComplete((status, error) -> {
                     scheduleResponse(source, () -> {
                     if (error != null) {
